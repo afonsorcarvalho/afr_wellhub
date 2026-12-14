@@ -205,3 +205,18 @@ porte para o TotalPass. No erp2: deploy com envio automático desligado → rela
   trazem o mesmo `checkoutSession`. O Asaas **não** copia `externalReference` do bloco `subscription` do checkout
   (assinatura Wellhub de maio: `externalReference: null`); a descrição só existe por causa do PUT pós-pagamento.
   Prova de dono da assinatura nova na troca = `checkoutSession` da assinatura igual ao checkout de troca.
+
+### Ponta a ponta no sandbox (2026-12-14, `odoo-teste`)
+
+- Conferência: apontou o colaborador cuja assinatura local (`sub_mitzyoctwmr89qsx`) já estava deletada no Asaas
+  (remoto `DELETED`, cobrança `PENDING` local → `DELETED` remoto). Aplicar gravou o status e zerou a inadimplência.
+- Troca: assinatura de teste com 1 cobrança `OVERDUE` → e-mail com os dois caminhos → user pagou o checkout de troca.
+  Resultado: assinatura nova `ACTIVE` com `checkoutSession` = checkout de troca (prova de dono ok); PUT pós-pagamento
+  gravou `externalReference: afr_wh_sub_{id}` e a descrição; vencida antiga apagada; assinatura antiga deletada;
+  sem estorno (correto: só uma cobrança paga); colaborador adimplente; aviso ao admin enfileirado; chatter registrado.
+- `CHECKOUT_PAID` simulado no endpoint HTTP real com payload mínimo `{"checkout": {"id": ...}}` (o webhook não alcança
+  localhost). `GET /v3/checkouts/{id}` não devolve o checkout, então não deu para ver se o Asaas ecoa
+  `externalReference` `afr_wh_cc_`; a localização caiu no `card_update_checkout_id`, como previsto.
+- Achado: a varredura de ausentes marcava `EXCLUDED` as cobranças **pagas** de assinaturas aposentadas (bug latente do
+  main, rotineiro com a troca). Corrigido: varredura restrita à assinatura atual, pagas nunca varridas, e a troca
+  exclui explicitamente as abertas da assinatura antiga após apagá-la.
