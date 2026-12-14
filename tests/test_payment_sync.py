@@ -50,6 +50,24 @@ class TestPaymentSyncAbsentSweep(WellhubCase):
         self.assertEqual(self._status("pay_new_blank"), "EXCLUDED")
         self.assertEqual(self._status("pay_new_seen"), "CONFIRMED")
 
+    def test_subscription_scoped_sweep_spares_paid_blank_subscription_payments(self):
+        collab = self.collab
+        collab.with_context(afr_wellhub_skip_asaas_sync=True).write(
+            {"asaas_subscription_id": "sub_new"}
+        )
+        self.make_payment("pay_blank_rec", "RECEIVED", self.days_ago(40), sub="")
+        self.make_payment("pay_blank_conf", "CONFIRMED", self.days_ago(41), sub="")
+        self.make_payment("pay_blank_cash", "RECEIVED_IN_CASH", self.days_ago(42), sub="")
+        self.make_payment("pay_blank_pend", "PENDING", self.days_ago(-5), sub="")
+        self.make_payment("pay_blank_over", "OVERDUE", self.days_ago(5), sub="")
+        self._listing([])
+        collab._sync_payments_from_asaas_impl()
+        self.assertEqual(self._status("pay_blank_rec"), "RECEIVED")
+        self.assertEqual(self._status("pay_blank_conf"), "CONFIRMED")
+        self.assertEqual(self._status("pay_blank_cash"), "RECEIVED_IN_CASH")
+        self.assertEqual(self._status("pay_blank_pend"), "EXCLUDED")
+        self.assertEqual(self._status("pay_blank_over"), "EXCLUDED")
+
     def test_customer_scoped_sweep_keeps_current_behavior(self):
         collab = self.collab
         collab.with_context(afr_wellhub_skip_asaas_sync=True).write(

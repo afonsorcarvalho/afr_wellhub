@@ -12,6 +12,9 @@ from odoo import api, fields, models
 # Literal usado no campo status quando a cobrança não existe mais na listagem sincronizada.
 STATUS_EXCLUDED = "EXCLUDED"
 
+# Status de cobrança Asaas considerados pagos (documentação; eventos PAYMENT_CONFIRMED / RECEIVED).
+ASAAS_PAYMENT_STATUSES_PAID = frozenset({"RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"})
+
 
 class WellhubAsaasPayment(models.Model):
     _name = "wellhub.asaas.payment"
@@ -125,6 +128,7 @@ class WellhubAsaasPayment(models.Model):
         Com ``subscription_id`` (listagem filtrada por assinatura) só são candidatas as
         cobranças dessa assinatura ou sem assinatura: as de assinaturas aposentadas (troca de
         cartão) não aparecem nessa listagem e mantêm o status, preservando o histórico pago.
+        Cobrança paga sem assinatura também nunca é excluída (histórico pago).
         """
         seen = {str(x) for x in (seen_asaas_payment_ids or []) if x is not None}
         sub = (subscription_id or "").strip()
@@ -134,8 +138,11 @@ class WellhubAsaasPayment(models.Model):
             and (p.status or "") != STATUS_EXCLUDED
             and (
                 not sub
-                or not (p.asaas_subscription_id or "").strip()
                 or (p.asaas_subscription_id or "").strip() == sub
+                or (
+                    not (p.asaas_subscription_id or "").strip()
+                    and (p.status or "").upper() not in ASAAS_PAYMENT_STATUSES_PAID
+                )
             )
         )
         if to_update:

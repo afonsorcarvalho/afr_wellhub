@@ -14,10 +14,9 @@ import odoo
 from odoo import SUPERUSER_ID, _, api, fields, models
 from odoo.exceptions import UserError, ValidationError
 
-_logger = logging.getLogger(__name__)
+from .wellhub_asaas_payment import ASAAS_PAYMENT_STATUSES_PAID as _ASAAS_PAYMENT_STATUSES_PAID
 
-# Status de cobrança Asaas considerados pagos (documentação; eventos PAYMENT_CONFIRMED / RECEIVED).
-_ASAAS_PAYMENT_STATUSES_PAID = frozenset({"RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"})
+_logger = logging.getLogger(__name__)
 
 # Eventos do webhook que agendam o envio automático do e-mail de regularização.
 _DUNNING_TRIGGER_EVENTS = frozenset(
@@ -2466,9 +2465,6 @@ class WellhubCollaborator(models.Model):
             try:
                 api_asaas.subscription_delete(old)
                 summary.append(_("Assinatura antiga %s cancelada.") % old)
-                # O Asaas remove as cobranças pendentes junto com a assinatura: o espelho local
-                # das em aberto (nunca as pagas) acompanha.
-                self._card_update_exclude_open_payments(old)
             except Exception as exc:
                 _logger.exception(
                     "Wellhub troca de cartão: falha ao cancelar %s (collaborator id=%s).",
@@ -2479,6 +2475,10 @@ class WellhubCollaborator(models.Model):
                     manual
                     % (_("cancelar a assinatura %(sub)s (%(err)s)") % {"sub": old, "err": exc})
                 )
+            else:
+                # O Asaas remove as cobranças pendentes junto com a assinatura: o espelho local
+                # das em aberto (nunca as pagas) acompanha.
+                self._card_update_exclude_open_payments(old)
 
         # 5. Sincroniza as cobranças (o colaborador deve sair de inadimplente).
         try:
