@@ -8,6 +8,8 @@ import threading
 import time
 from datetime import timedelta
 
+from markupsafe import Markup
+
 import odoo
 from odoo import SUPERUSER_ID, _, api, fields, models
 from odoo.exceptions import UserError, ValidationError
@@ -1913,6 +1915,217 @@ class WellhubCollaborator(models.Model):
         )
         self._portal_commit_and_spawn_card_update()
         return ("pending", 0)
+
+    # ------------------------------------------------------------------
+    # Conclusão da troca de cartão
+    # ------------------------------------------------------------------
+
+    def _card_update_find_refund_target(self, new_subscription_id):
+        """Id da 1ª cobrança paga (e não removida) da assinatura nova, ou ``""``."""
+        api_asaas = self.env["afr.wellhub.asaas.api"]
+        offset = 0
+        while True:
+            data = api_asaas.payments_list(
+                subscription_id=new_subscription_id, offset=offset
+            ) or {}
+            items = data.get("data") or []
+            for item in items:
+                if item.get("deleted"):
+                    continue
+                if (item.get("status") or "").upper() in _ASAAS_PAYMENT_STATUSES_PAID:
+                    return str(item.get("id") or "")
+            if not data.get("hasMore") or not items:
+                return ""
+            offset += len(items)
+
+    def _card_update_complete(self, new_subscription_id):
+        """Conclui a troca de cartão depois que o checkout de troca foi pago (spec §5).
+
+        Idempotente: sem troca pendente não faz nada (o Asaas reenvia webhooks, e
+        ``CHECKOUT_PAID`` e ``PAYMENT_CONFIRMED`` da nova assinatura chegam os dois). A nova
+        assinatura vira a vigente no passo 1, que nunca é desfeito; falhas nos passos
+        seguintes vão para o resumo enviado ao administrador, para conclusão manual.
+        """
+        self.ensure_one()
+        if not self.card_update_pending:
+            return
+        # Dois webhooks podem chegar juntos: serializa pela linha e relê o estado.
+        self.env.cr.execute(
+            "SELECT id FROM wellhub_collaborator WHERE id = %s FOR UPDATE", [self.id]
+        )
+        self.invalidate_recordset()
+        if not self.card_update_pending:
+            return
+        new = (new_subscription_id or "").strip()
+        old = (self.card_update_old_subscription_id or "").strip()
+        old_payment_id = (self.card_update_old_payment_id or "").strip()
+        if not new or new == old or new in self._retired_subscription_ids():
+            _logger.warning(
+                "Wellhub troca de cartão: assinatura %r ignorada (antiga=%s, collaborator id=%s).",
+                new_subscription_id,
+                old or "—",
+                self.id,
+            )
+            return
+
+        api_asaas = self.env["afr.wellhub.asaas.api"]
+        collab = self.with_context(afr_wellhub_skip_asaas_sync=True)
+        manual = _("concluir manualmente no painel do Asaas: %s")
+        summary = [
+            _("Assinatura nova (vigente): %s") % new,
+            _("Assinatura antiga: %s") % (old or "—"),
+        ]
+
+        # 1. Adota a nova assinatura (nunca desfeito).
+        collab.write(
+            {"asaas_subscription_id": new, "asaas_subscription_remote_status": False}
+        )
+        if old:
+            collab._retire_subscription(old)
+        try:
+            api_asaas.subscription_apply_local_metadata(self, new)
+        except Exception as exc:
+            _logger.exception(
+                "Wellhub troca de cartão: falha ao aplicar metadados em %s (collaborator id=%s).",
+                new,
+                self.id,
+            )
+            summary.append(
+                _("Não foi possível atualizar descrição/juros/multa da assinatura nova (%s).")
+                % exc
+            )
+
+        # 2. Cobrança antiga que motivou a troca: apaga se em aberto; estorna a nova se já paga.
+        if not old_payment_id:
+            summary.append(_("Nenhuma cobrança antiga registrada na troca."))
+        else:
+            try:
+                remote = api_asaas._request(
+                    "GET", f"/v3/payments/{old_payment_id}", allow_404=True
+                )
+                # Cobrança removida volta 200 com ``deleted`` e o status antigo: checar antes.
+                if remote is None or remote.get("deleted"):
+                    summary.append(
+                        _("Cobrança antiga %s já não existe no Asaas: nada a apagar nem estornar.")
+                        % old_payment_id
+                    )
+                elif (remote.get("status") or "").upper() in _ASAAS_PAYMENT_STATUSES_PAID:
+                    refund_id = self._card_update_find_refund_target(new)
+                    if refund_id:
+                        api_asaas.payment_refund(refund_id)
+                        summary.append(
+                            _(
+                                "A cobrança antiga %(old)s já estava paga: estorno da "
+                                "cobrança %(new)s da assinatura nova solicitado."
+                            )
+                            % {"old": old_payment_id, "new": refund_id}
+                        )
+                    else:
+                        summary.append(
+                            _(
+                                "A cobrança antiga %s já estava paga, mas a cobrança paga da "
+                                "assinatura nova não foi encontrada: estorno não localizado — "
+                                "concluir manualmente no painel do Asaas."
+                            )
+                            % old_payment_id
+                        )
+                else:
+                    api_asaas.payment_delete(old_payment_id)
+                    summary.append(
+                        _("Cobrança em aberto %s da assinatura antiga removida.")
+                        % old_payment_id
+                    )
+            except Exception as exc:
+                _logger.exception(
+                    "Wellhub troca de cartão: falha ao tratar a cobrança %s (collaborator id=%s).",
+                    old_payment_id,
+                    self.id,
+                )
+                summary.append(
+                    manual
+                    % (_("tratar a cobrança antiga %(id)s (%(err)s)")
+                       % {"id": old_payment_id, "err": exc})
+                )
+
+        if old:
+            # 3. Outras cobranças em aberto da antiga: não são tocadas, só avisadas.
+            try:
+                extra = [
+                    str(item.get("id"))
+                    for item in api_asaas.subscription_open_payments(old)
+                    if str(item.get("id") or "") != old_payment_id
+                ]
+                if extra:
+                    summary.append(
+                        _(
+                            "Outras cobranças em aberto na assinatura antiga, não alteradas: %s"
+                        )
+                        % ", ".join(extra)
+                    )
+            except Exception as exc:
+                _logger.exception(
+                    "Wellhub troca de cartão: falha ao listar cobranças de %s (collaborator id=%s).",
+                    old,
+                    self.id,
+                )
+                summary.append(
+                    manual
+                    % (_("conferir cobranças em aberto da assinatura %(sub)s (%(err)s)")
+                       % {"sub": old, "err": exc})
+                )
+
+            # 4. Cancela a assinatura antiga.
+            try:
+                api_asaas.subscription_delete(old)
+                summary.append(_("Assinatura antiga %s cancelada.") % old)
+            except Exception as exc:
+                _logger.exception(
+                    "Wellhub troca de cartão: falha ao cancelar %s (collaborator id=%s).",
+                    old,
+                    self.id,
+                )
+                summary.append(
+                    manual
+                    % (_("cancelar a assinatura %(sub)s (%(err)s)") % {"sub": old, "err": exc})
+                )
+
+        # 5. Sincroniza as cobranças (o colaborador deve sair de inadimplente).
+        try:
+            # Savepoint: a sincronização grava espelhos; erro de banco não pode abortar o resto.
+            with self.env.cr.savepoint():
+                self._sync_payments_from_asaas_impl()
+        except Exception as exc:
+            _logger.exception(
+                "Wellhub troca de cartão: falha ao sincronizar cobranças (collaborator id=%s).",
+                self.id,
+            )
+            summary.append(_("Não foi possível sincronizar as cobranças (%s).") % exc)
+
+        # 6. Limpa o estado da troca e o token.
+        collab.write(
+            {
+                "card_update_pending": False,
+                "card_update_checkout_id": False,
+                "card_update_checkout_url": False,
+                "card_update_checkout_expires_at": False,
+                "card_update_old_subscription_id": False,
+                "card_update_old_payment_id": False,
+                "card_update_started_at": False,
+                "card_update_token": False,
+                "card_update_token_expiry": False,
+            }
+        )
+
+        # 7-8. Chatter e aviso ao administrador.
+        summary = [str(line) for line in summary]
+        self.message_post(
+            body=Markup("<p>%s</p>") % _("Colaborador trocou o cartão.")
+            + Markup("<br/>").join(summary)
+        )
+        self._send_admin_template(
+            "afr_wellhub.mail_template_wellhub_card_update_admin",
+            ctx={"summary_lines": summary},
+        )
 
     @api.model
     def _portal_signup_token_expiry_string(self):

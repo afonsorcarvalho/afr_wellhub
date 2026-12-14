@@ -1,0 +1,233 @@
+# -*- coding: utf-8 -*-
+"""Conclusão da troca de cartão: adota a nova assinatura, limpa a antiga, idempotente."""
+
+from datetime import timedelta
+
+from odoo import fields
+from odoo.exceptions import UserError
+from odoo.addons.mail.tests.common import MailCase
+
+from .common import FakeAsaas, WellhubCase
+
+ADMIN_SUBJECT = "trocou o cartão"
+
+
+class TestCardUpdateComplete(WellhubCase, MailCase):
+
+    def setUp(self):
+        super().setUp()
+        self.collab.with_context(afr_wellhub_skip_asaas_sync=True).write(
+            {
+                "card_update_token": "tok_abc",
+                "card_update_token_expiry": fields.Datetime.now() + timedelta(days=7),
+                "card_update_pending": True,
+                "card_update_checkout_id": "chk_1",
+                "card_update_checkout_url": "https://asaas/c/chk_1",
+                "card_update_checkout_expires_at": fields.Datetime.now()
+                + timedelta(hours=1),
+                "card_update_old_subscription_id": "sub_old",
+                "card_update_old_payment_id": "pay_a",
+                "card_update_started_at": fields.Datetime.now(),
+                "asaas_subscription_remote_status": "ACTIVE",
+            }
+        )
+
+    def _pay(self, pid, status, sub, due_days_ago=3):
+        return {
+            "id": pid,
+            "customer": "cus_1",
+            "subscription": sub,
+            "status": status,
+            "value": 78.9,
+            "dueDate": fields.Date.to_string(self.days_ago(due_days_ago)),
+            "invoiceUrl": "https://asaas/i/%s" % pid,
+        }
+
+    def _fake(self, old_status="OVERDUE", old_payments=None, new_payments=None, extra=None):
+        old_payments = (
+            old_payments
+            if old_payments is not None
+            else [self._pay("pay_a", old_status, "sub_old")]
+        )
+        new_payments = (
+            new_payments
+            if new_payments is not None
+            else [self._pay("pay_n1", "CONFIRMED", "sub_new", 0)]
+        )
+        by_sub = {"sub_old": old_payments, "sub_new": new_payments}
+        unfiltered = []
+        # Conferido no cleanup: um AssertionError aqui seria engolido pelo ``except``.
+        self.addCleanup(lambda: self.assertEqual(unfiltered, []))
+
+        def payments(params, _body):
+            sub = (params or {}).get("subscription")
+            if not sub:
+                unfiltered.append(params)
+                raise UserError("payments_list sem filtro de assinatura")
+            return {"data": by_sub.get(sub, []), "hasMore": False}
+
+        routes = {
+            ("PUT", "/v3/subscriptions/sub_new"): {"id": "sub_new"},
+            ("GET", "/v3/payments/pay_a"): self._pay("pay_a", old_status, "sub_old"),
+            ("GET", "/v3/payments"): payments,
+            ("DELETE", "/v3/payments/pay_a"): {"deleted": True, "id": "pay_a"},
+            ("POST", "/v3/payments/pay_n1/refund"): {"id": "pay_n1", "status": "REFUNDED"},
+            ("DELETE", "/v3/subscriptions/sub_old"): {"deleted": True, "id": "sub_old"},
+        }
+        routes.update(extra or {})
+        return self.patch_asaas(FakeAsaas(routes))
+
+    @staticmethod
+    def _mutations(fake):
+        return [(m, p) for (m, p, _params, _body) in fake.calls if m != "GET"]
+
+    def _admin_mails(self):
+        return self._new_mails.filtered(lambda m: ADMIN_SUBJECT in (m.subject or ""))
+
+    def _assert_swap_state_cleared(self):
+        c = self.collab
+        self.assertFalse(c.card_update_pending)
+        self.assertFalse(c.card_update_token)
+        self.assertFalse(c.card_update_token_expiry)
+        self.assertFalse(c.card_update_checkout_id)
+        self.assertFalse(c.card_update_checkout_url)
+        self.assertFalse(c.card_update_checkout_expires_at)
+        self.assertFalse(c.card_update_old_subscription_id)
+        self.assertFalse(c.card_update_old_payment_id)
+        self.assertFalse(c.card_update_started_at)
+
+    def test_happy_path_order(self):
+        fake = self._fake()
+        with self.mock_mail_gateway():
+            self.collab._card_update_complete("sub_new")
+        self.assertEqual(
+            self._mutations(fake),
+            [
+                ("PUT", "/v3/subscriptions/sub_new"),
+                ("DELETE", "/v3/payments/pay_a"),
+                ("DELETE", "/v3/subscriptions/sub_old"),
+            ],
+        )
+        self.assertEqual(self.collab.asaas_subscription_id, "sub_new")
+        self.assertIn("sub_old", self.collab._retired_subscription_ids())
+        self.assertFalse(self.collab.asaas_subscription_remote_status)
+        self._assert_swap_state_cleared()
+        mails = self._admin_mails()
+        self.assertEqual(len(mails), 1)
+        self.assertIn("sub_new", mails.body_html)
+        self.assertIn("sub_old", mails.body_html)
+        self.assertIn("pay_a", mails.body_html)
+        # A nova cobrança paga foi espelhada pela sincronização.
+        self.assertIn("pay_n1", self.collab.payment_ids.mapped("asaas_payment_id"))
+        self.assertFalse(self.collab.is_delinquent)
+        notes = self.collab.message_ids.filtered(
+            lambda m: "Colaborador trocou o cartão" in (m.body or "")
+        )
+        self.assertEqual(len(notes), 1)
+        self.assertIn("sub_new", notes.body)
+
+    def test_idempotent_second_call(self):
+        fake = self._fake()
+        with self.mock_mail_gateway():
+            self.collab._card_update_complete("sub_new")
+            n_calls = len(fake.calls)
+            self.collab._card_update_complete("sub_new")
+        self.assertEqual(len(fake.calls), n_calls)
+        self.assertEqual(len(self._admin_mails()), 1)
+
+    def test_old_paid_meanwhile_refunds_new(self):
+        fake = self._fake(old_status="CONFIRMED")
+        with self.mock_mail_gateway():
+            self.collab._card_update_complete("sub_new")
+        mutations = self._mutations(fake)
+        self.assertIn(("POST", "/v3/payments/pay_n1/refund"), mutations)
+        self.assertNotIn(("DELETE", "/v3/payments/pay_a"), mutations)
+        self.assertIn(("DELETE", "/v3/subscriptions/sub_old"), mutations)
+        self.assertEqual(self.collab.asaas_subscription_id, "sub_new")
+        self.assertIn("estorno", self._admin_mails().body_html)
+
+    def test_refund_skips_deleted_and_unpaid_new_payments(self):
+        new = [
+            dict(self._pay("pay_n0", "CONFIRMED", "sub_new", 0), deleted=True),
+            self._pay("pay_n2", "PENDING", "sub_new", -30),
+            self._pay("pay_n1", "RECEIVED", "sub_new", 0),
+        ]
+        fake = self._fake(old_status="RECEIVED", new_payments=new)
+        with self.mock_mail_gateway():
+            self.collab._card_update_complete("sub_new")
+        refunds = [c for c in self._mutations(fake) if c[0] == "POST"]
+        self.assertEqual(refunds, [("POST", "/v3/payments/pay_n1/refund")])
+
+    def test_refund_target_not_found_is_reported(self):
+        fake = self._fake(old_status="CONFIRMED", new_payments=[])
+        with self.mock_mail_gateway():
+            self.collab._card_update_complete("sub_new")
+        self.assertFalse([c for c in self._mutations(fake) if c[0] == "POST"])
+        body = self._admin_mails().body_html
+        self.assertIn("estorno não localizado", body)
+        self._assert_swap_state_cleared()
+
+    def test_old_payment_already_deleted(self):
+        removed = dict(self._pay("pay_a", "OVERDUE", "sub_old"), deleted=True)
+        fake = self._fake(extra={("GET", "/v3/payments/pay_a"): removed})
+        with self.mock_mail_gateway():
+            self.collab._card_update_complete("sub_new")
+        mutations = self._mutations(fake)
+        self.assertNotIn(("DELETE", "/v3/payments/pay_a"), mutations)
+        self.assertFalse([c for c in mutations if c[0] == "POST"])
+        self.assertIn(("DELETE", "/v3/subscriptions/sub_old"), mutations)
+
+    def test_old_payment_not_found(self):
+        fake = self._fake(extra={("GET", "/v3/payments/pay_a"): FakeAsaas.NOT_FOUND})
+        with self.mock_mail_gateway():
+            self.collab._card_update_complete("sub_new")
+        mutations = self._mutations(fake)
+        self.assertNotIn(("DELETE", "/v3/payments/pay_a"), mutations)
+        self.assertIn(("DELETE", "/v3/subscriptions/sub_old"), mutations)
+
+    def test_second_overdue_left_untouched(self):
+        old = [
+            self._pay("pay_a", "OVERDUE", "sub_old", 40),
+            self._pay("pay_b", "OVERDUE", "sub_old", 10),
+        ]
+        fake = self._fake(old_payments=old)
+        with self.mock_mail_gateway():
+            self.collab._card_update_complete("sub_new")
+        mutations = self._mutations(fake)
+        self.assertNotIn(("DELETE", "/v3/payments/pay_b"), mutations)
+        self.assertIn(("DELETE", "/v3/subscriptions/sub_old"), mutations)
+        self.assertIn("pay_b", self._admin_mails().body_html)
+
+    def test_delete_failure_does_not_undo(self):
+        def fail(_params, _body):
+            raise UserError("Erro Asaas (400): não foi possível remover")
+
+        self._fake(extra={("DELETE", "/v3/subscriptions/sub_old"): fail})
+        with self.mock_mail_gateway():
+            self.collab._card_update_complete("sub_new")
+        self.assertEqual(self.collab.asaas_subscription_id, "sub_new")
+        self.assertIn("sub_old", self.collab._retired_subscription_ids())
+        self._assert_swap_state_cleared()
+        self.assertIn("concluir manualmente", self._admin_mails().body_html)
+
+    def test_not_pending_does_nothing(self):
+        self.collab.with_context(afr_wellhub_skip_asaas_sync=True).write(
+            {"card_update_pending": False}
+        )
+        fake = self.patch_asaas(FakeAsaas())
+        with self.mock_mail_gateway():
+            self.collab._card_update_complete("sub_new")
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(self.collab.asaas_subscription_id, "sub_old")
+        self.assertFalse(self._admin_mails())
+
+    def test_same_or_retired_subscription_is_ignored(self):
+        fake = self.patch_asaas(FakeAsaas())
+        self.collab._retire_subscription("sub_older")
+        with self.mock_mail_gateway():
+            self.collab._card_update_complete("sub_old")
+            self.collab._card_update_complete("sub_older")
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(self.collab.asaas_subscription_id, "sub_old")
+        self.assertTrue(self.collab.card_update_pending)
+        self.assertFalse(self._admin_mails())
