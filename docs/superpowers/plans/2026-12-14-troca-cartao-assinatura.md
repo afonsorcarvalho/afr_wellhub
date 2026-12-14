@@ -46,7 +46,7 @@ Commits: `git -C /home/afonso/docker/odoo18_teste/addons/afr_wellhub ...`, sem p
 
 1. **Webhook de cobrança da assinatura antiga depois da troca:** a cobrança antiga não pode trazer a assinatura antiga de volta como vigente (`subscription_just_discovered` em `_webhook_process_payment` faria isso hoje). Teste na Task 1.
 2. **Asaas reenvia `CHECKOUT_PAID` e também manda `PAYMENT_CONFIRMED` da nova:** a conclusão roda uma vez só, sem segundo DELETE nem segundo estorno. Teste na Task 7.
-3. **Colaborador abandona o checkout de troca e o Asaas consegue cobrar o cartão antigo:** nada muda. Um novo clique no link mostra "já está em dia" e não cria checkout. Teste na Task 6.
+3. **Colaborador abandona o checkout de troca e o Asaas consegue cobrar o cartão antigo:** nada muda. Um novo clique no link mostra "já está em dia" e não cria checkout. Se o checkout de troca ainda estiver aberto, o link continua apontando para ele (para não chamar o Asaas no reload), e um pagamento nele cai no estorno automático da Task 7. Testes nas Tasks 6 e 7.
 4. **Link clicado duas vezes ou depois de 7 dias:** o segundo clique reaproveita o checkout vigente; depois de 7 dias, mostra a página de erro. Teste na Task 6.
 5. **Evento do TotalPass na mesma conta:** checkout `afr_tp_cc_*` ou cobrança de assinatura `afr_tp_*` não pode casar com colaborador Wellhub. Teste na Task 8.
 
