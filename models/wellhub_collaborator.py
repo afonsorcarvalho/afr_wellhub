@@ -338,9 +338,11 @@ class WellhubCollaborator(models.Model):
         "payment_ids.status",
         "payment_ids.due_date",
         "payment_ids.asaas_subscription_id",
+        "asaas_retired_subscription_ids",
     )
     def _compute_wellhub_subscription_status(self):
         today = fields.Date.context_today(self)
+        retired_paid_since = today - timedelta(days=31)
         for rec in self:
             delinquent = False
             has_paid = False
@@ -369,6 +371,17 @@ class WellhubCollaborator(models.Model):
                         if (pay.status or "").upper() in _ASAAS_PAYMENT_STATUSES_PAID:
                             has_paid = True
                             break
+                if not delinquent and not has_paid:
+                    # Troca com cobrança dupla: a 1ª da nova foi estornada e o mês está pago
+                    # na assinatura aposentada. Vale por um ciclo (31 dias do vencimento).
+                    retired = rec._retired_subscription_ids()
+                    has_paid = any(
+                        (pay.asaas_subscription_id or "").strip() in retired
+                        and (pay.status or "").upper() in _ASAAS_PAYMENT_STATUSES_PAID
+                        and pay.due_date
+                        and pay.due_date >= retired_paid_since
+                        for pay in rec.payment_ids
+                    )
             active = (
                 rec.wellhub_subscription_enrolled
                 and bool(sub_id)
@@ -572,6 +585,15 @@ class WellhubCollaborator(models.Model):
 
     def write(self, vals):
         res = super().write(vals)
+        if "wellhub_subscription_enrolled" in vals and not vals["wellhub_subscription_enrolled"]:
+            # Desinscrito: troca de cartão em andamento e link do e-mail deixam de valer.
+            swapping = self.filtered(
+                lambda r: r.card_update_pending
+                or r.card_update_token
+                or r.card_update_old_subscription_id
+            )
+            if swapping:
+                swapping._card_update_reset(clear_token=True)
         if self.env.context.get("afr_wellhub_skip_asaas_sync"):
             return res
         if any(
@@ -727,6 +749,9 @@ class WellhubCollaborator(models.Model):
         vencimento da nova assinatura é hoje. Não toca ``asaas_checkout_*`` nem ``signup_*``.
         """
         self.ensure_one()
+        if not self.card_update_pending:
+            # A troca foi descartada (abandono/bloqueio/conclusão) antes de a thread rodar.
+            return False
         now = fields.Datetime.from_string(fields.Datetime.now())
         cached_url = (self.card_update_checkout_url or "").strip()
         if (
@@ -758,7 +783,9 @@ class WellhubCollaborator(models.Model):
             raise UserError(
                 _("Resposta inesperada do Asaas ao criar checkout (id ou URL ausente).")
             )
-        expires_at = now + timedelta(minutes=api._checkout_minutes_to_expire())
+        # Conta a validade a partir da resposta: o POST pode levar 45-60 s.
+        created_at = fields.Datetime.from_string(fields.Datetime.now())
+        expires_at = created_at + timedelta(minutes=api._checkout_minutes_to_expire())
         skip.write(
             {
                 "card_update_checkout_id": checkout_id,
@@ -848,6 +875,18 @@ class WellhubCollaborator(models.Model):
                 continue
             rec = self.browse(row.get("collaborator_id")).exists()
             if not rec:
+                continue
+            if (row.get("local_subscription_id") or "").strip() != (
+                rec.asaas_subscription_id or ""
+            ).strip():
+                # Assinatura mudou (ex.: troca de cartão) depois da coleta: snapshot velho.
+                _logger.warning(
+                    "Reconcile: linha do colaborador %s ignorada; assinatura coletada %s, "
+                    "atual %s.",
+                    rec.id,
+                    row.get("local_subscription_id") or "—",
+                    rec.asaas_subscription_id or "—",
+                )
                 continue
             rec = rec.with_context(afr_wellhub_skip_asaas_sync=True)
             rec.write({"asaas_subscription_remote_status": row.get("remote_status")})
@@ -1086,23 +1125,36 @@ class WellhubCollaborator(models.Model):
                     collab.id,
                 )
 
+    def _card_update_reset(self, clear_token=False):
+        """Descarta a troca de cartão em andamento (abandono: nada muda no Asaas).
+
+        Mantém ``card_update_token``/``card_update_token_expiry`` salvo ``clear_token``: o
+        link do e-mail continua válido e o próximo clique reavalia do zero.
+        """
+        vals = {
+            "card_update_pending": False,
+            "card_update_checkout_id": False,
+            "card_update_checkout_url": False,
+            "card_update_checkout_expires_at": False,
+            "card_update_started_at": False,
+            "card_update_old_subscription_id": False,
+            "card_update_old_payment_id": False,
+        }
+        if clear_token:
+            vals.update({"card_update_token": False, "card_update_token_expiry": False})
+        self.with_context(afr_wellhub_skip_asaas_sync=True).write(vals)
+
     def _webhook_process_card_update_checkout(self, checkout, event):
         """Evento do checkout de troca de cartão atual (``card_update_checkout_id``).
 
         ``CHECKOUT_PAID`` conclui a troca com a assinatura criada por este checkout;
-        expirado/cancelado libera o link para que o próximo clique crie um checkout novo
-        (a troca continua pendente). Não mexe em ``asaas_checkout_*`` nem ``signup_*``.
+        expirado/cancelado é abandono (spec §5, nada muda): descarta a troca inteira e o
+        próximo clique no link reavalia do zero. Não mexe em ``asaas_checkout_*`` nem
+        ``signup_*``.
         """
         self.ensure_one()
         if event in ("CHECKOUT_EXPIRED", "CHECKOUT_CANCELED"):
-            self.with_context(afr_wellhub_skip_asaas_sync=True).write(
-                {
-                    "card_update_checkout_id": False,
-                    "card_update_checkout_url": False,
-                    "card_update_checkout_expires_at": False,
-                    "card_update_started_at": False,
-                }
-            )
+            self._card_update_reset()
             return
         if event != "CHECKOUT_PAID" or not self.card_update_pending:
             return
@@ -1136,6 +1188,54 @@ class WellhubCollaborator(models.Model):
             )
             return
         self._card_update_complete(sub_id)
+
+    def _webhook_process_stale_card_update_paid(self, checkout):
+        """``CHECKOUT_PAID`` de um checkout de troca deste colaborador que não é o atual.
+
+        Com troca pendente ele é a troca (o colaborador pagou um link anterior): conclui com a
+        assinatura dele. Sem troca pendente é um pagamento a mais (outro checkout já concluiu
+        a troca): não muda nada e avisa o administrador para conferir/estornar.
+        """
+        self.ensure_one()
+        checkout_id = (checkout.get("id") or "").strip()
+        if self.card_update_pending:
+            self._webhook_process_card_update_checkout(checkout, "CHECKOUT_PAID")
+            return
+        sub_obj = checkout.get("subscription")
+        sub_id = (sub_obj.get("id") or "").strip() if isinstance(sub_obj, dict) else ""
+        if sub_id and sub_id == (self.asaas_subscription_id or "").strip():
+            # Reenvio do CHECKOUT_PAID do checkout que concluiu a troca.
+            _logger.info(
+                "Asaas webhook checkout: troca %s já concluída (collaborator id=%s); ignorado.",
+                checkout_id,
+                self.id,
+            )
+            return
+        note = str(
+            _(
+                "Checkout de troca antigo %s foi pago depois de outro — possível cobrança "
+                "dupla, conferir/estornar no Asaas."
+            )
+            % checkout_id
+        )
+        summary = [note]
+        if sub_id:
+            summary.append(str(_("Assinatura criada por esse checkout: %s") % sub_id))
+        summary.append(
+            str(_("Assinatura vigente: %s") % (self.asaas_subscription_id or "—"))
+        )
+        _logger.warning(
+            "Asaas webhook checkout: checkout de troca %s pago sem troca pendente "
+            "(collaborator id=%s, sub=%s).",
+            checkout_id,
+            self.id,
+            sub_id or "—",
+        )
+        self.message_post(body=Markup("<br/>").join(summary))
+        self._send_admin_template(
+            "afr_wellhub.mail_template_wellhub_card_update_admin",
+            ctx={"summary_lines": summary},
+        )
 
     def _webhook_process_card_update_payment(self, payment):
         """Cobrança gerada pelo checkout de troca: espelha e, se paga, conclui a troca.
@@ -1225,6 +1325,9 @@ class WellhubCollaborator(models.Model):
             collab._webhook_process_card_update_checkout(checkout, event)
             return
         if is_swap_ref:
+            if event == "CHECKOUT_PAID":
+                collab._webhook_process_stale_card_update_paid(checkout)
+                return
             _logger.warning(
                 "Asaas webhook checkout: checkout de troca %s não é o atual de collaborator "
                 "id=%s (atual=%s); ignorado. event=%s",
@@ -1390,7 +1493,11 @@ class WellhubCollaborator(models.Model):
         Grava ``asaas_subscription_remote_status`` e faz upsert das cobranças em aberto. Erro de
         transporte/5xx do Asaas propaga (``UserError``) sem gravar nada.
 
-        :return: ``{"state": "inactive"|"none"|"single"|"multiple", "payments": recordset}``
+        Só cobranças de cartão de crédito contam: a troca de cartão não resolve boleto/Pix.
+        Havendo só cobranças em aberto de outro meio, o estado é ``not_card``.
+
+        :return: ``{"state": "inactive"|"none"|"not_card"|"single"|"multiple",
+            "payments": recordset}`` (``payments`` só com as de cartão)
         """
         self.ensure_one()
         Payment = self.env["wellhub.asaas.payment"]
@@ -1406,11 +1513,19 @@ class WellhubCollaborator(models.Model):
         if remote != "ACTIVE":
             return {"state": "inactive", "payments": Payment}
         payments = Payment
+        non_card = 0
         for item in open_items:
-            payments |= Payment.upsert_from_asaas_payment_dict(item, self)
+            record = Payment.upsert_from_asaas_payment_dict(item, self)
+            if (item.get("billingType") or "").strip().upper() != "CREDIT_CARD":
+                non_card += 1
+                continue
+            payments |= record
         payments = payments.sorted(lambda p: (p.due_date or fields.Date.today(), p.id))
         count = len(payments)
-        state = "none" if count == 0 else "single" if count == 1 else "multiple"
+        if count == 0:
+            state = "not_card" if non_card else "none"
+        else:
+            state = "single" if count == 1 else "multiple"
         return {"state": state, "payments": payments}
 
     def _dunning_send(self, force=False):
@@ -1421,7 +1536,7 @@ class WellhubCollaborator(models.Model):
         self.ensure_one()
         result = self._dunning_evaluate()
         state, payments = result["state"], result["payments"]
-        if state in ("inactive", "none"):
+        if state in ("inactive", "none", "not_card"):
             return state
         if not force and all(p.dunning_email_sent_at for p in payments):
             return "already_sent"
@@ -1461,6 +1576,13 @@ class WellhubCollaborator(models.Model):
             )
         if state == "none":
             raise UserError(_("Não há mensalidade em aberto no Asaas."))
+        if state == "not_card":
+            raise UserError(
+                _(
+                    "A cobrança em aberto não é de cartão de crédito; "
+                    "a troca de cartão não se aplica."
+                )
+            )
         return {
             "type": "ir.actions.client",
             "tag": "display_notification",
@@ -1935,6 +2057,16 @@ class WellhubCollaborator(models.Model):
         contact = self._card_update_contact()
         if state == "none":
             return self._card_update_msg_already_paid()
+        if state == "not_card":
+            if contact:
+                return _(
+                    "Sua mensalidade em aberto não é de cartão de crédito. "
+                    "Para regularizar, fale com a empresa: %s."
+                ) % contact
+            return _(
+                "Sua mensalidade em aberto não é de cartão de crédito. "
+                "Para regularizar, fale com a empresa."
+            )
         if state == "multiple":
             if contact:
                 return _(
@@ -1984,11 +2116,11 @@ class WellhubCollaborator(models.Model):
                 ):
                     return ("ready", cached_url)
                 # Checkout pronto mas vencido: trata como clique novo (reavalia abaixo).
-            else:
+            elif self.card_update_started_at:
                 started = self.card_update_started_at
                 elapsed = (
                     now - fields.Datetime.from_string(fields.Datetime.to_string(started))
-                ).total_seconds() if started else 0
+                ).total_seconds()
                 if elapsed >= self._CHECKOUT_ASYNC_TIMEOUT_SECONDS:
                     self._spawn_async_checkout(card_update=True)
                     return (
@@ -1999,6 +2131,7 @@ class WellhubCollaborator(models.Model):
                         ),
                     )
                 return ("pending", int(elapsed))
+            # Pendente sem URL e sem início registrado: estado órfão, trata como clique novo.
 
         try:
             result = self._dunning_evaluate()
@@ -2014,6 +2147,9 @@ class WellhubCollaborator(models.Model):
                 ),
             )
         if result["state"] != "single":
+            if self.card_update_pending:
+                # A reavaliação não permite mais a troca: descarta a pendente.
+                self._card_update_reset()
             return ("blocked", self._card_update_blocked_message(result["state"]))
 
         self.with_context(afr_wellhub_skip_asaas_sync=True).write(
@@ -2052,6 +2188,43 @@ class WellhubCollaborator(models.Model):
                 return ""
             offset += len(items)
 
+    def _card_update_subscription_is_proven_ours(self, subscription_id):
+        """Prova positiva de que ``subscription_id`` é a assinatura Wellhub deste colaborador.
+
+        Exige ``externalReference`` igual a ``afr_wh_sub_{id}`` ou descrição com «Wellhub» e,
+        quando os dois lados são conhecidos, o mesmo customer. Falha de API, 404 ou dúvida →
+        False (ao contrário de ``_asaas_subscription_is_ours``, que em dúvida aceita): a troca
+        cancela assinatura e estorna cobrança, e a conta Asaas é compartilhada com o TotalPass.
+        """
+        self.ensure_one()
+        try:
+            sub = self.env["afr.wellhub.asaas.api"]._request(
+                "GET", f"/v3/subscriptions/{subscription_id}", allow_404=True
+            )
+        except Exception as exc:
+            _logger.warning(
+                "Wellhub troca de cartão: não foi possível consultar a assinatura %s "
+                "(collaborator id=%s): %s",
+                subscription_id,
+                self.id,
+                exc,
+            )
+            return False
+        if not isinstance(sub, dict) or sub.get("deleted"):
+            return False
+        ext_ref = (sub.get("externalReference") or "").strip()
+        description = sub.get("description") or ""
+        if not (
+            ext_ref == self._asaas_subscription_external_reference()
+            or "Wellhub" in description
+        ):
+            return False
+        remote_customer = (sub.get("customer") or "").strip()
+        local_customer = (self.asaas_customer_id or "").strip()
+        if remote_customer and local_customer and remote_customer != local_customer:
+            return False
+        return True
+
     def _card_update_complete(self, new_subscription_id):
         """Conclui a troca de cartão depois que o checkout de troca foi pago (spec §5).
 
@@ -2079,6 +2252,29 @@ class WellhubCollaborator(models.Model):
                 new_subscription_id,
                 old or "—",
                 self.id,
+            )
+            return
+
+        if not self._card_update_subscription_is_proven_ours(new):
+            note = _(
+                "Troca de cartão não concluída automaticamente: não foi possível confirmar "
+                "que a assinatura %s é do Wellhub — conferir no Asaas."
+            ) % new
+            _logger.warning(
+                "Wellhub troca de cartão: assinatura %s sem prova de ser do Wellhub "
+                "(collaborator id=%s); troca não concluída.",
+                new,
+                self.id,
+            )
+            summary = [
+                str(note),
+                str(_("Assinatura antiga (mantida): %s") % (old or "—")),
+                str(_("Cobrança que motivou a troca: %s") % (old_payment_id or "—")),
+            ]
+            self.message_post(body=Markup("<br/>").join(summary))
+            self._send_admin_template(
+                "afr_wellhub.mail_template_wellhub_card_update_admin",
+                ctx={"summary_lines": summary},
             )
             return
 

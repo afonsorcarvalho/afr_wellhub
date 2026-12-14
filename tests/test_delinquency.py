@@ -54,3 +54,26 @@ class TestDelinquency(WellhubCase):
         )
         self.assertEqual(mirrored.collaborator_id, self.collab)
         self.assertEqual(fake.calls, [])
+
+    def test_paid_on_retired_subscription_keeps_active_after_refund(self):
+        """Troca com cobrança dupla: a antiga foi paga e a 1ª da nova, estornada."""
+        self.collab.with_context(afr_wellhub_skip_asaas_sync=True).write(
+            {"asaas_subscription_id": "sub_new"}
+        )
+        self.collab._retire_subscription("sub_old")
+        self.make_payment("pay_a", "CONFIRMED", self.days_ago(3), sub="sub_old")
+        self.make_payment("pay_n1", "REFUNDED", self.today(), sub="sub_new")
+        self.assertIs(self.collab.wellhub_subscription_active, True)
+        self.assertIs(self.collab.is_delinquent, False)
+
+    def test_old_paid_on_retired_subscription_does_not_count(self):
+        self.collab.with_context(afr_wellhub_skip_asaas_sync=True).write(
+            {"asaas_subscription_id": "sub_new"}
+        )
+        self.collab._retire_subscription("sub_old")
+        self.make_payment("pay_a", "CONFIRMED", self.days_ago(40), sub="sub_old")
+        self.assertIs(self.collab.wellhub_subscription_active, False)
+
+    def test_paid_on_unrelated_subscription_does_not_count(self):
+        self.make_payment("pay_a", "CONFIRMED", self.days_ago(3), sub="sub_other")
+        self.assertIs(self.collab.wellhub_subscription_active, False)

@@ -27,7 +27,7 @@ class TestCardUpdateStart(WellhubCase):
         self.spawn = patcher.start()
         self.addCleanup(patcher.stop)
 
-    def _pay_dict(self, pid, due_days_ago=3, status="OVERDUE"):
+    def _pay_dict(self, pid, due_days_ago=3, status="OVERDUE", billing_type="CREDIT_CARD"):
         return {
             "id": pid,
             "customer": "cus_1",
@@ -36,6 +36,7 @@ class TestCardUpdateStart(WellhubCase):
             "value": 78.9,
             "dueDate": fields.Date.to_string(self.days_ago(due_days_ago)),
             "invoiceUrl": "https://asaas/i/%s" % pid.split("_")[-1],
+            "billingType": billing_type,
         }
 
     def _fake_open(self, payments):
@@ -167,7 +168,159 @@ class TestCardUpdateStart(WellhubCase):
         spawn.assert_called_once_with(card_update=True)
         self.assertEqual(fake.calls, [])
 
+    # ---- abandono / estado órfão (C1) ----
+
+    def _pending_state(self, **extra):
+        vals = {
+            "card_update_pending": True,
+            "card_update_old_subscription_id": "sub_old",
+            "card_update_old_payment_id": "pay_a",
+            "card_update_started_at": fields.Datetime.now() - timedelta(minutes=30),
+            "card_update_checkout_id": "chk_cc",
+            "card_update_checkout_url": "https://sandbox.asaas.com/c/x",
+            "card_update_checkout_expires_at": fields.Datetime.now() + timedelta(hours=1),
+        }
+        vals.update(extra)
+        self.collab.with_context(afr_wellhub_skip_asaas_sync=True).write(vals)
+
+    def test_click_after_expired_webhook_starts_new_swap(self):
+        self._pending_state()
+        self._fake_open([self._pay_dict("pay_a")])
+        self.env["wellhub.collaborator"]._webhook_process_checkout(
+            {
+                "id": "chk_cc",
+                "externalReference": "afr_wh_cc_%s" % self.collab.id,
+                "customer": "cus_1",
+            },
+            "CHECKOUT_EXPIRED",
+        )
+        self.assertEqual(self.collab.action_portal_card_update(), ("pending", 0))
+        self.assertEqual(self.spawn.call_count, 1)
+        self.assertTrue(self.collab.card_update_pending)
+        self.assertTrue(self.collab.card_update_started_at)
+        self.assertFalse(self.collab.card_update_checkout_id)
+
+    def test_orphan_pending_without_url_nor_start_is_fresh_click(self):
+        self._pending_state(
+            card_update_started_at=False,
+            card_update_checkout_id=False,
+            card_update_checkout_url=False,
+            card_update_checkout_expires_at=False,
+        )
+        fake = self._fake_open([self._pay_dict("pay_a")])
+        self.assertEqual(self.collab.action_portal_card_update(), ("pending", 0))
+        self.assertEqual(self.spawn.call_count, 1)
+        self.assertTrue(fake.calls)
+        self.assertTrue(self.collab.card_update_started_at)
+
+    def test_blocked_reevaluation_clears_pending_swap(self):
+        # Checkout vencido: reavalia; a fatura já foi paga => bloqueia e descarta a troca.
+        self._pending_state(
+            card_update_checkout_expires_at=fields.Datetime.now() - timedelta(minutes=1)
+        )
+        self._fake_open([])
+        status, _msg = self.collab.action_portal_card_update()
+        self.assertEqual(status, "blocked")
+        c = self.collab
+        self.assertFalse(c.card_update_pending)
+        self.assertFalse(c.card_update_checkout_id)
+        self.assertFalse(c.card_update_checkout_url)
+        self.assertFalse(c.card_update_checkout_expires_at)
+        self.assertFalse(c.card_update_started_at)
+        self.assertFalse(c.card_update_old_subscription_id)
+        self.assertFalse(c.card_update_old_payment_id)
+        self.assertEqual(c.card_update_token, "tok_abc")
+        self.spawn.assert_not_called()
+
+    # ---- cobrança em aberto que não é de cartão (I6) ----
+
+    def test_non_card_open_payment_blocked(self):
+        self.collab.company_id.write({"email": "empresa@example.com", "phone": False})
+        self._fake_open([self._pay_dict("pay_a", billing_type="BOLETO")])
+        status, msg = self.collab.action_portal_card_update()
+        self.assertEqual(status, "blocked")
+        self.assertIn("fale com a empresa", msg)
+        self.assertIn("empresa@example.com", msg)
+        self.assertNotIn("não está ativa", msg)
+        self.assertNotIn("em dia", msg)
+        self.assertFalse(self.collab.card_update_pending)
+        self.spawn.assert_not_called()
+
+    def test_non_card_does_not_make_multiple(self):
+        self._fake_open(
+            [self._pay_dict("pay_a"), self._pay_dict("pay_b", 10, billing_type="PIX")]
+        )
+        self.assertEqual(self.collab.action_portal_card_update(), ("pending", 0))
+        self.assertEqual(self.collab.card_update_old_payment_id, "pay_a")
+
+    # ---- desinscrição (M2) ----
+
+    def test_unenroll_clears_swap_state(self):
+        self._pending_state()
+        self.patch_asaas(
+            FakeAsaas({("DELETE", "/v3/subscriptions/sub_old"): {"deleted": True}})
+        )
+        self.collab.write({"wellhub_subscription_enrolled": False})
+        c = self.collab
+        self.assertFalse(c.card_update_pending)
+        self.assertFalse(c.card_update_checkout_id)
+        self.assertFalse(c.card_update_old_subscription_id)
+        self.assertFalse(c.card_update_old_payment_id)
+        self.assertFalse(c.card_update_started_at)
+        self.assertFalse(c.card_update_token)
+
+    def test_unenroll_with_skip_context_clears_swap_state(self):
+        self._pending_state()
+        self.patch_asaas(FakeAsaas())
+        self.collab.with_context(afr_wellhub_skip_asaas_sync=True).write(
+            {"wellhub_subscription_enrolled": False}
+        )
+        self.assertFalse(self.collab.card_update_pending)
+        self.assertFalse(self.collab.card_update_old_payment_id)
+
+    # ---- thread do checkout de troca ----
+
+    def test_ensure_checkout_noop_when_not_pending(self):
+        fake = self.patch_asaas(FakeAsaas())
+        self.assertFalse(self.collab.card_update_pending)
+        self.collab._ensure_card_update_checkout()
+        self.assertEqual(fake.calls, [])
+        self.assertFalse(self.collab.card_update_checkout_id)
+
+    def test_ensure_checkout_expiry_counts_from_after_create(self):
+        self.collab.with_context(afr_wellhub_skip_asaas_sync=True).write(
+            {"card_update_pending": True}
+        )
+        base = fields.Datetime.now()
+        offset = [timedelta(0)]
+
+        def post(_params, _body):
+            # A chamada ao Asaas demora: o relógio anda 50 s durante o POST.
+            offset[0] = timedelta(seconds=50)
+            return {"id": "chk_cc", "link": "https://sandbox.asaas.com/c/x"}
+
+        self.patch_asaas(
+            FakeAsaas(
+                {
+                    ("GET", "/v3/subscriptions/sub_old"): {"value": 78.9, "status": "ACTIVE"},
+                    ("POST", "/v3/checkouts"): post,
+                }
+            )
+        )
+        minutes = self.env["afr.wellhub.asaas.api"]._checkout_minutes_to_expire()
+        with patch.object(
+            fields.Datetime, "now", new=lambda *a, **k: base + offset[0]
+        ):
+            self.collab._ensure_card_update_checkout()
+        self.assertEqual(
+            self.collab.card_update_checkout_expires_at,
+            base + timedelta(seconds=50) + timedelta(minutes=minutes),
+        )
+
     def test_ensure_checkout_uses_remote_value_and_cc_ref(self):
+        self.collab.with_context(afr_wellhub_skip_asaas_sync=True).write(
+            {"card_update_pending": True}
+        )
         old_checkout = self.collab.asaas_checkout_id
         fake = self.patch_asaas(
             FakeAsaas(

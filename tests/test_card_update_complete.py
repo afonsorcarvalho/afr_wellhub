@@ -67,6 +67,8 @@ class TestCardUpdateComplete(WellhubCase, MailCase):
             return {"data": by_sub.get(sub, []), "hasMore": False}
 
         routes = {
+            # Prova de que a assinatura nova é do Wellhub (C2).
+            ("GET", "/v3/subscriptions/sub_new"): self._sub_new(),
             ("PUT", "/v3/subscriptions/sub_new"): {"id": "sub_new"},
             ("GET", "/v3/payments/pay_a"): self._pay("pay_a", old_status, "sub_old"),
             ("GET", "/v3/payments"): payments,
@@ -76,6 +78,17 @@ class TestCardUpdateComplete(WellhubCase, MailCase):
         }
         routes.update(extra or {})
         return self.patch_asaas(FakeAsaas(routes))
+
+    def _sub_new(self, **extra):
+        data = {
+            "id": "sub_new",
+            "customer": "cus_1",
+            "status": "ACTIVE",
+            "externalReference": "afr_wh_sub_%s" % self.collab.id,
+            "description": "",
+        }
+        data.update(extra)
+        return data
 
     @staticmethod
     def _mutations(fake):
@@ -260,3 +273,90 @@ class TestCardUpdateComplete(WellhubCase, MailCase):
         self.assertEqual(self.collab.asaas_subscription_id, "sub_old")
         self.assertTrue(self.collab.card_update_pending)
         self.assertFalse(self._admin_mails())
+
+    # ---- prova de que a assinatura nova é do Wellhub (C2) ----
+
+    def _assert_not_completed(self, fake):
+        self.assertEqual(self._mutations(fake), [])
+        c = self.collab
+        self.assertEqual(c.asaas_subscription_id, "sub_old")
+        self.assertNotIn("sub_old", c._retired_subscription_ids())
+        self.assertTrue(c.card_update_pending)
+        self.assertEqual(c.card_update_old_subscription_id, "sub_old")
+        self.assertEqual(c.card_update_old_payment_id, "pay_a")
+        self.assertEqual(c.card_update_token, "tok_abc")
+        self.assertEqual(c.asaas_subscription_remote_status, "ACTIVE")
+        mails = self._admin_mails()
+        self.assertEqual(len(mails), 1)
+        self.assertIn("não foi possível confirmar", mails.body_html)
+        self.assertIn("sub_new", mails.body_html)
+        self.assertIn("conferir no Asaas", mails.body_html)
+        notes = self.collab.message_ids.filtered(
+            # Sem assunto: a nota do chatter, não o mail.mail do aviso enfileirado.
+            lambda m: "não foi possível confirmar" in (m.body or "") and not m.subject
+        )
+        self.assertEqual(len(notes), 1)
+
+    def test_ownership_get_failure_does_not_complete(self):
+        def boom(_params, _body):
+            raise UserError("Erro Asaas (503): indisponível")
+
+        fake = self._fake(extra={("GET", "/v3/subscriptions/sub_new"): boom})
+        with self.mock_mail_gateway():
+            self.collab._card_update_complete("sub_new")
+        self._assert_not_completed(fake)
+
+    def test_ownership_not_found_does_not_complete(self):
+        fake = self._fake(extra={("GET", "/v3/subscriptions/sub_new"): FakeAsaas.NOT_FOUND})
+        with self.mock_mail_gateway():
+            self.collab._card_update_complete("sub_new")
+        self._assert_not_completed(fake)
+
+    def test_ownership_totalpass_subscription_does_not_complete(self):
+        tp = self._sub_new(
+            externalReference="afr_tp_sub_9",
+            description="[Assinatura recorrente TotalPass] Colaborador Teste",
+        )
+        fake = self._fake(extra={("GET", "/v3/subscriptions/sub_new"): tp})
+        with self.mock_mail_gateway():
+            self.collab._card_update_complete("sub_new")
+        self._assert_not_completed(fake)
+
+    def test_ownership_unmarked_subscription_does_not_complete(self):
+        fake = self._fake(
+            extra={("GET", "/v3/subscriptions/sub_new"): self._sub_new(externalReference="")}
+        )
+        with self.mock_mail_gateway():
+            self.collab._card_update_complete("sub_new")
+        self._assert_not_completed(fake)
+
+    def test_ownership_other_customer_does_not_complete(self):
+        fake = self._fake(
+            extra={("GET", "/v3/subscriptions/sub_new"): self._sub_new(customer="cus_other")}
+        )
+        with self.mock_mail_gateway():
+            self.collab._card_update_complete("sub_new")
+        self._assert_not_completed(fake)
+
+    def test_ownership_wellhub_description_completes(self):
+        sub = self._sub_new(
+            externalReference="",
+            description="[Assinatura recorrente Wellhub] Colaborador Teste",
+        )
+        self._fake(extra={("GET", "/v3/subscriptions/sub_new"): sub})
+        with self.mock_mail_gateway():
+            self.collab._card_update_complete("sub_new")
+        self.assertEqual(self.collab.asaas_subscription_id, "sub_new")
+        self._assert_swap_state_cleared()
+
+    def test_ownership_other_wellhub_collaborator_ref_does_not_complete(self):
+        fake = self._fake(
+            extra={
+                ("GET", "/v3/subscriptions/sub_new"): self._sub_new(
+                    externalReference="afr_wh_sub_%s" % (self.collab.id + 1000)
+                )
+            }
+        )
+        with self.mock_mail_gateway():
+            self.collab._card_update_complete("sub_new")
+        self._assert_not_completed(fake)

@@ -162,23 +162,95 @@ class TestCardUpdateWebhooks(WellhubCase, MailCase):
             self.assertFalse(self.collab.card_update_checkout_url, event)
             self.assertFalse(self.collab.card_update_checkout_expires_at, event)
             self.assertFalse(self.collab.card_update_started_at, event)
-            self.assertTrue(self.collab.card_update_pending, event)
+            # Abandono: a troca inteira é descartada (spec §5); o link do e-mail continua.
+            self.assertFalse(self.collab.card_update_pending, event)
+            self.assertFalse(self.collab.card_update_old_subscription_id, event)
+            self.assertFalse(self.collab.card_update_old_payment_id, event)
+            self.assertEqual(self.collab.card_update_token, "tok_abc", event)
+            self.assertTrue(self.collab.card_update_token_expiry, event)
+            self.assertEqual(self.collab.asaas_subscription_id, "sub_old", event)
             self.assertEqual(self.collab.asaas_checkout_status, "PAID", event)
+            self.collab.with_context(afr_wellhub_skip_asaas_sync=True).write(
+                {"card_update_pending": True}
+            )
         self.complete.assert_not_called()
 
-    def test_checkout_stale_swap_ref_ignored(self):
-        """Ref ``afr_wh_cc_`` de um checkout de troca que não é o atual: nada muda."""
+    def _admin_swap_mails(self):
+        return self._new_mails.filtered(lambda m: "trocou o cartão" in (m.subject or ""))
+
+    def test_checkout_stale_swap_expired_ignored(self):
+        """Ref ``afr_wh_cc_`` de um checkout de troca antigo expirado: nada muda."""
         self.patch_asaas(FakeAsaas())
-        self.env["wellhub.collaborator"]._webhook_process_checkout(
-            self._checkout(checkout_id="chk_cc_old"), "CHECKOUT_EXPIRED"
-        )
-        self.env["wellhub.collaborator"]._webhook_process_checkout(
-            self._checkout(checkout_id="chk_cc_old"), "CHECKOUT_PAID"
-        )
+        for event in ("CHECKOUT_EXPIRED", "CHECKOUT_CANCELED", "CHECKOUT_CREATED"):
+            self.env["wellhub.collaborator"]._webhook_process_checkout(
+                self._checkout(checkout_id="chk_cc_old"), event
+            )
+        self.assertTrue(self.collab.card_update_pending)
         self.assertEqual(self.collab.card_update_checkout_id, "chk_cc")
+        self.assertEqual(self.collab.card_update_old_payment_id, "pay_a")
         self.assertEqual(self.collab.asaas_checkout_status, "PAID")
         self.assertEqual(self.collab.asaas_checkout_id, "chk_signup")
         self.complete.assert_not_called()
+
+    def test_checkout_stale_swap_paid_while_pending_completes(self):
+        """Checkout de troca antigo pago com troca pendente: é a troca; conclui com ele."""
+        self.patch_asaas(FakeAsaas())
+        with self.mock_mail_gateway():
+            self.env["wellhub.collaborator"]._webhook_process_checkout(
+                self._checkout(checkout_id="chk_cc_old", sub="sub_stale"), "CHECKOUT_PAID"
+            )
+        self.assertEqual(self._completed_with(), ["sub_stale"])
+        self.assertEqual(self.complete.call_args.args[0], self.collab)
+        self.assertEqual(self.collab.asaas_checkout_status, "PAID")
+        self.assertEqual(self.collab.asaas_checkout_id, "chk_signup")
+        self.assertFalse(self._paid_mails())
+
+    def test_checkout_stale_swap_paid_without_pending_alerts_admin(self):
+        """Checkout de troca antigo pago depois de outro já concluído: só avisa (cobrança dupla)."""
+        self.collab.with_context(afr_wellhub_skip_asaas_sync=True).write(
+            {
+                "asaas_subscription_id": "sub_new",
+                "card_update_pending": False,
+                "card_update_checkout_id": False,
+                "card_update_checkout_url": False,
+                "card_update_old_subscription_id": False,
+                "card_update_old_payment_id": False,
+            }
+        )
+        self.patch_asaas(FakeAsaas())
+        with self.mock_mail_gateway():
+            self.env["wellhub.collaborator"]._webhook_process_checkout(
+                self._checkout(checkout_id="chk_cc_old", sub="sub_stale"), "CHECKOUT_PAID"
+            )
+        self.complete.assert_not_called()
+        self.assertEqual(self.collab.asaas_subscription_id, "sub_new")
+        self.assertFalse(self.collab.card_update_pending)
+        mails = self._admin_swap_mails()
+        self.assertEqual(len(mails), 1)
+        self.assertIn("chk_cc_old", mails.body_html)
+        self.assertIn("cobrança dupla", mails.body_html)
+        notes = self.collab.message_ids.filtered(
+            lambda m: "chk_cc_old" in (m.body or "") and not m.subject
+        )
+        self.assertEqual(len(notes), 1)
+        self.assertFalse(self._paid_mails())
+
+    def test_checkout_completed_swap_resend_is_silent(self):
+        """Reenvio do CHECKOUT_PAID da troca já concluída (assinatura dele é a vigente): nada."""
+        self.collab.with_context(afr_wellhub_skip_asaas_sync=True).write(
+            {
+                "asaas_subscription_id": "sub_new",
+                "card_update_pending": False,
+                "card_update_checkout_id": False,
+            }
+        )
+        self.patch_asaas(FakeAsaas())
+        with self.mock_mail_gateway():
+            self.env["wellhub.collaborator"]._webhook_process_checkout(
+                self._checkout(), "CHECKOUT_PAID"
+            )
+        self.complete.assert_not_called()
+        self.assertFalse(self._admin_swap_mails())
 
     def test_checkout_swap_found_by_checkout_id_without_ref(self):
         self.patch_asaas(FakeAsaas())

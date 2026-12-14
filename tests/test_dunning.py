@@ -12,7 +12,9 @@ from .common import FakeAsaas, WellhubCase
 
 class TestDunning(WellhubCase, MailCase):
 
-    def _pay_dict(self, pid, due_days_ago, status="OVERDUE", sub="sub_old"):
+    def _pay_dict(
+        self, pid, due_days_ago, status="OVERDUE", sub="sub_old", billing_type="CREDIT_CARD"
+    ):
         return {
             "id": pid,
             "customer": "cus_1",
@@ -21,6 +23,7 @@ class TestDunning(WellhubCase, MailCase):
             "value": 78.9,
             "dueDate": fields.Date.to_string(self.days_ago(due_days_ago)),
             "invoiceUrl": "https://asaas/i/%s" % pid.split("_")[-1],
+            "billingType": billing_type,
         }
 
     def _fake(self, payments, remote=None):
@@ -206,3 +209,32 @@ class TestDunning(WellhubCase, MailCase):
         self.assertEqual(len(self._new_mails), 1)
         self.assertEqual(self._new_mails.email_to, "adm@example.com")
         self.assertEqual(self._new_mails.state, "outgoing")
+
+    # ---- cobrança em aberto que não é de cartão (I6) ----
+
+    def test_boleto_overdue_is_not_card_and_sends_nothing(self):
+        self._fake([self._pay_dict("pay_1", 3, billing_type="BOLETO")])
+        with self.mock_mail_gateway():
+            self.assertEqual(self.collab._dunning_send(), "not_card")
+            self.assertEqual(self.collab._dunning_send(force=True), "not_card")
+        self.assertEqual(len(self._new_mails), 0)
+        self.assertFalse(self.collab.card_update_token)
+
+    def test_button_not_card_raises(self):
+        self._fake([self._pay_dict("pay_1", 3, billing_type="BOLETO")])
+        with self.mock_mail_gateway():
+            with self.assertRaises(UserError) as cm:
+                self.collab.action_send_dunning_email()
+        self.assertIn("não é de cartão de crédito", str(cm.exception))
+        self.assertEqual(len(self._new_mails), 0)
+
+    def test_non_card_ignored_next_to_card(self):
+        self._fake(
+            [
+                self._pay_dict("pay_1", 40, billing_type="PIX"),
+                self._pay_dict("pay_2", 3),
+            ]
+        )
+        result = self.collab._dunning_evaluate()
+        self.assertEqual(result["state"], "single")
+        self.assertEqual(result["payments"].mapped("asaas_payment_id"), ["pay_2"])

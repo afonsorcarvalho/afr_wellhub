@@ -109,6 +109,26 @@ class TestReconcile(WellhubCase):
         self.assertFalse(self.collab.asaas_subscription_remote_status)
         self.assertEqual(fake.calls, [])
 
+    def test_apply_skips_row_of_swapped_subscription(self):
+        """Linha coletada antes de uma troca de cartão: o snapshot é de outra assinatura."""
+        self.collab.with_context(afr_wellhub_skip_asaas_sync=True).write(
+            {"asaas_subscription_id": "sub_new"}
+        )
+        fake = self.patch_asaas(FakeAsaas())
+        rows = [
+            {
+                "collaborator_id": self.collab.id,
+                "name": self.collab.name,
+                "local_subscription_id": "sub_old",
+                "remote_status": "DELETED",
+                "payment_diffs": [],
+                "divergent": True,
+            }
+        ]
+        self.env["wellhub.collaborator"]._asaas_reconcile_apply(rows)
+        self.assertFalse(self.collab.asaas_subscription_remote_status)
+        self.assertEqual(fake.calls, [])
+
     def test_wizard_builds_report_and_applies(self):
         fake = self.patch_asaas(
             FakeAsaas(
