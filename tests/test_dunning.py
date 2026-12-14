@@ -119,13 +119,19 @@ class TestDunning(WellhubCase, MailCase):
 
     def test_mail_lists_only_evaluated_payments(self):
         """Cobrança local que o Asaas já não considera em aberto não vai no e-mail."""
-        self.make_payment("pay_stale", "OVERDUE", self.days_ago(60))
+        stale = self.make_payment("pay_stale", "OVERDUE", self.days_ago(60))
+        stale.invoice_url = "https://asaas/i/stale"
         self._fake([self._pay_dict("pay_1", 3)])
         with self.mock_mail_gateway():
             state = self.collab._dunning_send()
         self.assertEqual(state, "single")
-        self.assertNotIn("pay_stale", self._new_mails.body_html)
         self.assertEqual(len(self._new_mails), 1)
+        body = self._new_mails.body_html
+        self.assertNotIn("https://asaas/i/stale", body)
+        self.assertIn("https://asaas/i/1", body)
+        self.assertEqual(body.count("Pagar a fatura"), 1)
+        self.assertIn("/afr_wellhub/cartao?token=", body)
+        self.assertNotIn("mais de uma mensalidade em aberto", body)
 
     def test_inactive_sends_nothing(self):
         self.make_payment("pay_1", "OVERDUE", self.days_ago(3))
@@ -156,6 +162,7 @@ class TestDunning(WellhubCase, MailCase):
         with self.mock_mail_gateway():
             with self.assertRaises(UserError):
                 self.collab.action_send_dunning_email()
+        self.assertEqual(len(self._new_mails), 0)
 
     def test_button_sends_and_notifies(self):
         self._fake([self._pay_dict("pay_1", 3)])
