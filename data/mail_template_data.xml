@@ -119,48 +119,59 @@
             <field name="description">Enviado ao colaborador com mensalidade em aberto: pagar a fatura ou trocar o cartão.</field>
             <field name="body_html" type="html">
 <t t-set="open_payments" t-value="object._dunning_open_payment_records()"/>
-<div style="font-family: Arial, sans-serif; font-size: 14px; color: #2c3e50; max-width: 600px; margin: 0 auto;">
-    <p>Olá <strong><t t-out="object.name or ''"/></strong>,</p>
-    <p>Não conseguimos receber a mensalidade do seu benefício Wellhub.</p>
-
-    <div style="border: 1px solid #e8eef2; border-radius: 6px; padding: 16px; margin: 20px 0;">
-        <h3 style="margin: 0 0 8px 0;">Seu cartão está ok?</h3>
-        <p style="margin: 0 0 12px 0;">Se foi só um problema pontual, pague a fatura em aberto. Sua assinatura continua a mesma.</p>
-        <t t-foreach="open_payments" t-as="pay">
-            <p style="margin: 0 0 12px 0;">
-                Vencimento <t t-out="pay.due_date and pay.due_date.strftime('%d/%m/%Y') or ''"/>
-                &#8212; R$ <t t-out="'%.2f' % (pay.value or 0.0)"/><br/>
-                <a t-att-href="pay.invoice_url"
-                   style="background: #714B67; color: #fff; padding: 10px 24px; text-decoration: none; border-radius: 6px; display: inline-block; font-weight: 600; margin-top: 6px;">Pagar a fatura</a>
-            </p>
-        </t>
+<div style="margin: 0; padding: 24px 12px; background-color: #F3F1F6; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; color: #2B2F44; line-height: 1.55;">
+<div style="max-width: 600px; margin: 0 auto;">
+    <div style="background-color: #FF385C; background-image: linear-gradient(135deg, #FF385C 0%, #FF6B8B 45%, #6B5BFF 100%); padding: 28px 28px 26px 28px; border-radius: 22px 22px 0 0;">
+        <p style="margin: 0 0 14px 0; color: #FFFFFF; font-size: 13px; font-weight: 700; letter-spacing: 2px; text-transform: uppercase;">Wellhub</p>
+        <h1 style="margin: 0; color: #FFFFFF; font-size: 26px; line-height: 1.2; font-weight: 800;">Sua mensalidade está em aberto</h1>
     </div>
 
-    <t t-if="len(open_payments) == 1">
-        <div style="border: 1px solid #e8eef2; border-radius: 6px; padding: 16px; margin: 20px 0;">
-            <h3 style="margin: 0 0 8px 0;">Seu cartão expirou, foi bloqueado ou foi trocado?</h3>
-            <p style="margin: 0 0 12px 0;">Cadastre o cartão novo. A fatura em aberto é paga nele e as próximas mensalidades passam a ser cobradas nele.</p>
-            <p style="margin: 0 0 8px 0;">
-                <a t-att-href="object._card_update_url()"
-                   style="background: #714B67; color: #fff; padding: 10px 24px; text-decoration: none; border-radius: 6px; display: inline-block; font-weight: 600;">Trocar meu cartão</a>
-            </p>
-            <p style="margin: 0; font-size: 12px; color: #777;">Link válido por 7 dias.</p>
-        </div>
-    </t>
-    <t t-else="">
-        <div style="border: 1px solid #e8eef2; border-radius: 6px; padding: 16px; margin: 20px 0;">
-            <p style="margin: 0 0 8px 0;">Você tem mais de uma mensalidade em aberto. Para trocar o cartão, fale com a empresa:</p>
-            <p style="margin: 0;">
-                <t t-if="object.company_id.email"><t t-out="object.company_id.email"/></t>
-                <t t-if="object.company_id.email and object.company_id.phone"> &#8226; </t>
-                <t t-if="object.company_id.phone"><t t-out="object.company_id.phone"/></t>
-            </p>
-        </div>
-    </t>
+    <div style="background-color: #FFFFFF; padding: 28px; border-radius: 0 0 22px 22px;">
+        <p style="margin: 0 0 6px 0; font-size: 16px; color: #0F1222;">Olá <strong><t t-out="object.name or ''"/></strong>,</p>
+        <p style="margin: 0 0 24px 0; font-size: 15px; color: #6B6F86;">Não conseguimos receber a mensalidade do seu benefício Wellhub. Escolha o caminho que combina com a sua situação:</p>
 
-    <p style="margin-top: 24px; font-size: 12px; color: #777;">
-        <t t-out="object.company_id.name or ''"/>
-    </p>
+        <div style="background-color: #FAFAFC; border: 1px solid #ECEAF1; border-radius: 14px; padding: 20px; margin: 0 0 16px 0;">
+            <h3 style="margin: 0 0 6px 0; font-size: 17px; color: #0F1222;">Seu cartão está ok?</h3>
+            <p style="margin: 0 0 14px 0; font-size: 14px; color: #6B6F86;">Se foi só um problema pontual, pague a fatura em aberto. Sua assinatura continua a mesma.</p>
+            <t t-foreach="open_payments" t-as="pay">
+                <p style="margin: 0 0 14px 0; font-size: 14px; color: #2B2F44;">
+                    Vencimento <strong><t t-out="pay.due_date and pay.due_date.strftime('%d/%m/%Y') or ''"/></strong>
+                    &#8212; <strong>R$ <t t-out="('%.2f' % (pay.value or 0.0)).replace('.', ',')"/></strong>
+                </p>
+                <p t-attf-style="margin: 0 0 {{ '4px' if pay_last else '22px' }} 0;">
+                    <a t-att-href="pay.invoice_url"
+                       style="background-color: #FF385C; color: #FFFFFF; padding: 12px 26px; text-decoration: none; border-radius: 999px; display: inline-block; font-weight: 700; font-size: 15px;">Pagar a fatura</a>
+                </p>
+            </t>
+        </div>
+
+        <t t-if="len(open_payments) == 1">
+            <div style="background-color: #FFF1F3; border: 1px solid #FFD5DD; border-radius: 14px; padding: 20px; margin: 0 0 16px 0;">
+                <h3 style="margin: 0 0 6px 0; font-size: 17px; color: #0F1222;">Seu cartão expirou, foi bloqueado ou foi trocado?</h3>
+                <p style="margin: 0 0 14px 0; font-size: 14px; color: #6B6F86;">Cadastre o cartão novo. A fatura em aberto é paga nele e as próximas mensalidades passam a ser cobradas nele.</p>
+                <p style="margin: 0 0 10px 0;">
+                    <a t-att-href="object._card_update_url()"
+                       style="background-color: #6B5BFF; color: #FFFFFF; padding: 12px 26px; text-decoration: none; border-radius: 999px; display: inline-block; font-weight: 700; font-size: 15px;">Trocar meu cartão</a>
+                </p>
+                <p style="margin: 0; font-size: 12px; color: #6B6F86;">Link válido por 7 dias.</p>
+            </div>
+        </t>
+        <t t-else="">
+            <div style="background-color: #FFF1F3; border: 1px solid #FFD5DD; border-radius: 14px; padding: 20px; margin: 0 0 16px 0;">
+                <p style="margin: 0 0 8px 0; font-size: 14px; color: #2B2F44;">Você tem mais de uma mensalidade em aberto. Para trocar o cartão, fale com a empresa:</p>
+                <p style="margin: 0; font-size: 14px; font-weight: 700; color: #0F1222;">
+                    <t t-if="object.company_id.email"><t t-out="object.company_id.email"/></t>
+                    <t t-if="object.company_id.email and object.company_id.phone"> &#8226; </t>
+                    <t t-if="object.company_id.phone"><t t-out="object.company_id.phone"/></t>
+                </p>
+            </div>
+        </t>
+
+        <p style="margin: 24px 0 0 0; padding-top: 16px; border-top: 1px solid #ECEAF1; font-size: 12px; color: #6B6F86;">
+            Benefício Wellhub oferecido por <t t-out="object.company_id.name or ''"/>.
+        </p>
+    </div>
+</div>
 </div>
             </field>
         </record>
