@@ -105,11 +105,45 @@ class TestCardUpdateWebhooks(WellhubCase, MailCase):
             self.assertEqual(params.get("customer"), "cus_1")
             return {"data": [{"id": "sub_old"}, {"id": "sub_new"}]}
 
-        self.patch_asaas(FakeAsaas({("GET", "/v3/subscriptions"): subs}))
+        self.patch_asaas(
+            FakeAsaas(
+                {
+                    ("GET", "/v3/subscriptions"): subs,
+                    ("GET", "/v3/subscriptions/sub_new"): {
+                        "id": "sub_new",
+                        "externalReference": "afr_wh_sub_%s" % self.collab.id,
+                    },
+                }
+            )
+        )
         self.env["wellhub.collaborator"]._webhook_process_checkout(
             self._checkout(sub=None), "CHECKOUT_PAID"
         )
         self.assertEqual(self._completed_with(), ["sub_new"])
+
+    def test_checkout_paid_swap_customer_fallback_skips_totalpass(self):
+        def subs(params, _body):
+            if params.get("externalReference"):
+                return {"data": [{"id": "sub_old"}]}
+            return {"data": [{"id": "sub_tp"}]}
+
+        self.patch_asaas(
+            FakeAsaas(
+                {
+                    ("GET", "/v3/subscriptions"): subs,
+                    ("GET", "/v3/subscriptions/sub_tp"): {
+                        "id": "sub_tp",
+                        "externalReference": "afr_tp_sub_9",
+                        "description": "[Assinatura recorrente TotalPass] X",
+                    },
+                }
+            )
+        )
+        self.env["wellhub.collaborator"]._webhook_process_checkout(
+            self._checkout(sub=None), "CHECKOUT_PAID"
+        )
+        self.complete.assert_not_called()
+        self.assertTrue(self.collab.card_update_pending)
 
     def test_checkout_expired_swap_resets_url(self):
         self.patch_asaas(FakeAsaas())

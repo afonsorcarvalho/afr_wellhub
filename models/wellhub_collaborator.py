@@ -1104,13 +1104,17 @@ class WellhubCollaborator(models.Model):
             exclude = self._retired_subscription_ids() | ({old.strip()} - {""})
             api = self.env["afr.wellhub.asaas.api"]
             customer = (checkout.get("customer") or "").strip() or self.asaas_customer_id
-            sub_id = (
-                api.subscription_find_by_external_reference(
-                    self._asaas_subscription_external_reference(), exclude_ids=exclude
+            sub_id = api.subscription_find_by_external_reference(
+                self._asaas_subscription_external_reference(), exclude_ids=exclude
+            ) or ""
+            if not sub_id:
+                # O mesmo customer pode ter assinatura TotalPass: só aceita a do Wellhub.
+                sub_id = (
+                    api.subscription_find_latest_for_customer(customer, exclude_ids=exclude)
+                    or ""
                 )
-                or api.subscription_find_latest_for_customer(customer, exclude_ids=exclude)
-                or ""
-            )
+                if sub_id and not self._asaas_subscription_is_ours(sub_id):
+                    sub_id = ""
         if not sub_id:
             # A cobrança paga da nova assinatura (PAYMENT_CONFIRMED) também conclui a troca.
             _logger.warning(
