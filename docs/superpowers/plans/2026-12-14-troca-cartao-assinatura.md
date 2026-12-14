@@ -298,7 +298,7 @@ As Tasks 2, 3, 7 e 8 dependem destes fatos. O controlador roda os passos com um 
   - Para `new == old`, ou `new` em aposentadas: log de warning e retorno.
   - A ordem segue o spec §5:
     1. grava `asaas_subscription_id=new`, `_retire_subscription(old)`, zera `asaas_subscription_remote_status`, e aplica `subscription_apply_local_metadata(new)` em try;
-    2. `payment_get(old_payment_id)`:
+    2. `payment_get(old_payment_id)` (sandbox, anexo do spec: cobrança removida volta 200 com `deleted: true` e o status antigo — checar `deleted` **antes** do status; `deleted` → nada a apagar nem estornar):
        - status em aberto → `payment_delete`;
        - status pago → estorna a 1ª cobrança paga da nova (`payments_list(subscription_id=new)`, a primeira com status pago) via `payment_refund` e anota "estorno";
     3. demais cobranças em aberto da antiga (`subscription_open_payments(old)` menos `old_payment_id`) **não são tocadas** e entram no aviso ao admin;

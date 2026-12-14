@@ -183,3 +183,21 @@ Wellhub primeiro (problema real em produção no erp2), validação completa no 
 porte para o TotalPass. No erp2: deploy com envio automático desligado → relatório de reconciliação
 → user revisa → aplicar correções → ligar envio (estoque recebe e-mail no próximo ciclo). Deploy no erp2 segue o procedimento de cada módulo (backup, `git pull`,
 `-u`, restart do `odoo18-web-1`).
+
+## Anexo — Resultados no sandbox (2026-12-14)
+
+- (a) `POST /v3/subscriptions` com `nextDueDate` no passado → 400 `invalid_nextDueDate` ("Não é permitido data de
+  vencimento inferior a hoje"). Não dá para fabricar cobrança `OVERDUE` na hora; criar com vencimento hoje gera
+  `PENDING`. O sandbox tem cobranças `OVERDUE` antigas (assinatura de teste `sub_p4wdig9uwt50vme5`).
+- (b) `DELETE /v3/payments/{id}` numa cobrança `OVERDUE` → 200 `{"deleted": true, "id": ...}`. Reversível com
+  `POST /v3/payments/{id}/restore` (usado para desfazer a sonda).
+- (c) `DELETE /v3/subscriptions/{id}` remove junto as cobranças `PENDING` da assinatura (passam a `deleted: true`)
+  e `GET /v3/payments?subscription=` deixa de listá-las. Não testado com cobrança `OVERDUE` (não deu para
+  fabricar uma); por isso o passo 2 do §5 continua apagando a vencida explicitamente.
+- (d) `GET /v3/subscriptions/{id}` de assinatura deletada → 200, `status: "INACTIVE"`, `deleted: true`.
+  Id inexistente → 404 com corpo vazio.
+- (e) `GET /v3/payments/{id}` de cobrança removida → 200, `deleted: true`, **mas `status` continua o anterior**
+  (ex.: `OVERDUE`). Todo código que lê cobrança remota deve checar `deleted` antes de `status`.
+  Id inexistente → 404.
+- Extra: `GET /v3/payments` sem `subscription`/`customer` lista a conta inteira — nunca chamar `payments_list`
+  com os dois filtros vazios.
