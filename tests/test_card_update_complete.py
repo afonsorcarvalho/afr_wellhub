@@ -10,6 +10,7 @@ from odoo.addons.mail.tests.common import MailCase
 from .common import FakeAsaas, WellhubCase
 
 ADMIN_SUBJECT = "trocou o cartão"
+ALERT_SUBJECT = "precisa de conferência"
 
 
 class TestCardUpdateComplete(WellhubCase, MailCase):
@@ -84,8 +85,9 @@ class TestCardUpdateComplete(WellhubCase, MailCase):
             "id": "sub_new",
             "customer": "cus_1",
             "status": "ACTIVE",
-            "externalReference": "afr_wh_sub_%s" % self.collab.id,
-            "description": "",
+            # Fato (f) do anexo: o Asaas não copia externalReference; checkoutSession é a prova.
+            "externalReference": None,
+            "checkoutSession": "chk_1",
         }
         data.update(extra)
         return data
@@ -96,6 +98,9 @@ class TestCardUpdateComplete(WellhubCase, MailCase):
 
     def _admin_mails(self):
         return self._new_mails.filtered(lambda m: ADMIN_SUBJECT in (m.subject or ""))
+
+    def _alert_mails(self):
+        return self._new_mails.filtered(lambda m: ALERT_SUBJECT in (m.subject or ""))
 
     def _assert_swap_state_cleared(self):
         c = self.collab
@@ -108,6 +113,13 @@ class TestCardUpdateComplete(WellhubCase, MailCase):
         self.assertFalse(c.card_update_old_subscription_id)
         self.assertFalse(c.card_update_old_payment_id)
         self.assertFalse(c.card_update_started_at)
+
+    def test_happy_path_puts_subscription_external_reference(self):
+        fake = self._fake()
+        with self.mock_mail_gateway():
+            self.collab._card_update_complete("sub_new")
+        put = [c for c in fake.calls if c[:2] == ("PUT", "/v3/subscriptions/sub_new")][0]
+        self.assertEqual(put[3]["externalReference"], "afr_wh_sub_%s" % self.collab.id)
 
     def test_happy_path_order(self):
         fake = self._fake()
@@ -204,6 +216,7 @@ class TestCardUpdateComplete(WellhubCase, MailCase):
                 self.collab.with_context(afr_wellhub_skip_asaas_sync=True).write(
                     {
                         "card_update_pending": True,
+                        "card_update_checkout_id": "chk_1",
                         "card_update_old_subscription_id": "sub_old",
                         "card_update_old_payment_id": "pay_a",
                         "asaas_subscription_id": "sub_old",
@@ -286,11 +299,13 @@ class TestCardUpdateComplete(WellhubCase, MailCase):
         self.assertEqual(c.card_update_old_payment_id, "pay_a")
         self.assertEqual(c.card_update_token, "tok_abc")
         self.assertEqual(c.asaas_subscription_remote_status, "ACTIVE")
-        mails = self._admin_mails()
+        self.assertFalse(self._admin_mails())
+        mails = self._alert_mails()
         self.assertEqual(len(mails), 1)
         self.assertIn("não foi possível confirmar", mails.body_html)
         self.assertIn("sub_new", mails.body_html)
         self.assertIn("conferir no Asaas", mails.body_html)
+        self.assertNotIn("já é a vigente", mails.body_html)
         notes = self.collab.message_ids.filtered(
             # Sem assunto: a nota do chatter, não o mail.mail do aviso enfileirado.
             lambda m: "não foi possível confirmar" in (m.body or "") and not m.subject
@@ -312,22 +327,47 @@ class TestCardUpdateComplete(WellhubCase, MailCase):
             self.collab._card_update_complete("sub_new")
         self._assert_not_completed(fake)
 
+    def test_ownership_deleted_subscription_does_not_complete(self):
+        fake = self._fake(
+            extra={("GET", "/v3/subscriptions/sub_new"): self._sub_new(deleted=True)}
+        )
+        with self.mock_mail_gateway():
+            self.collab._card_update_complete("sub_new")
+        self._assert_not_completed(fake)
+
     def test_ownership_totalpass_subscription_does_not_complete(self):
         tp = self._sub_new(
             externalReference="afr_tp_sub_9",
             description="[Assinatura recorrente TotalPass] Colaborador Teste",
+            checkoutSession="chk_tp",
         )
         fake = self._fake(extra={("GET", "/v3/subscriptions/sub_new"): tp})
         with self.mock_mail_gateway():
             self.collab._card_update_complete("sub_new")
         self._assert_not_completed(fake)
 
-    def test_ownership_unmarked_subscription_does_not_complete(self):
-        fake = self._fake(
-            extra={("GET", "/v3/subscriptions/sub_new"): self._sub_new(externalReference="")}
+    def test_ownership_without_checkout_session_does_not_complete(self):
+        """Marcas antigas (ref/descrição Wellhub) não bastam: só o checkoutSession prova."""
+        sub = self._sub_new(
+            checkoutSession=None,
+            externalReference="afr_wh_sub_%s" % self.collab.id,
+            description="[Assinatura recorrente Wellhub] Colaborador Teste",
         )
+        fake = self._fake(extra={("GET", "/v3/subscriptions/sub_new"): sub})
         with self.mock_mail_gateway():
             self.collab._card_update_complete("sub_new")
+        self._assert_not_completed(fake)
+
+    def test_ownership_other_checkout_session_does_not_complete(self):
+        fake = self._fake(
+            extra={
+                ("GET", "/v3/subscriptions/sub_new"): self._sub_new(
+                    checkoutSession="chk_signup"
+                )
+            }
+        )
+        with self.mock_mail_gateway():
+            self.collab._card_update_complete("sub_new", checkout_id="chk_other")
         self._assert_not_completed(fake)
 
     def test_ownership_other_customer_does_not_complete(self):
@@ -338,25 +378,27 @@ class TestCardUpdateComplete(WellhubCase, MailCase):
             self.collab._card_update_complete("sub_new")
         self._assert_not_completed(fake)
 
-    def test_ownership_wellhub_description_completes(self):
-        sub = self._sub_new(
-            externalReference="",
-            description="[Assinatura recorrente Wellhub] Colaborador Teste",
-        )
-        self._fake(extra={("GET", "/v3/subscriptions/sub_new"): sub})
-        with self.mock_mail_gateway():
-            self.collab._card_update_complete("sub_new")
-        self.assertEqual(self.collab.asaas_subscription_id, "sub_new")
-        self._assert_swap_state_cleared()
-
-    def test_ownership_other_wellhub_collaborator_ref_does_not_complete(self):
-        fake = self._fake(
+    def test_ownership_passed_checkout_id_completes(self):
+        """Checkout de troca antigo (I1): a assinatura dele aponta para ele, não para o atual."""
+        self._fake(
             extra={
                 ("GET", "/v3/subscriptions/sub_new"): self._sub_new(
-                    externalReference="afr_wh_sub_%s" % (self.collab.id + 1000)
+                    checkoutSession="chk_stale"
                 )
             }
         )
         with self.mock_mail_gateway():
+            self.collab._card_update_complete("sub_new", checkout_id="chk_stale")
+        self.assertEqual(self.collab.asaas_subscription_id, "sub_new")
+        self._assert_swap_state_cleared()
+        self.assertEqual(len(self._admin_mails()), 1)
+        self.assertFalse(self._alert_mails())
+
+    def test_ownership_doubt_alert_is_not_repeated(self):
+        """Reenvios do Asaas (CHECKOUT_PAID + PAYMENT_CONFIRMED) não repetem o aviso."""
+        fake = self._fake(extra={("GET", "/v3/subscriptions/sub_new"): FakeAsaas.NOT_FOUND})
+        with self.mock_mail_gateway():
+            self.collab._card_update_complete("sub_new", checkout_id="chk_1")
+            self.collab._card_update_complete("sub_new", checkout_id="chk_1")
             self.collab._card_update_complete("sub_new")
         self._assert_not_completed(fake)

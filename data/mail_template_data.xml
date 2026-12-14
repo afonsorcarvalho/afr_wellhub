@@ -228,5 +228,34 @@
 </div>
             </field>
         </record>
+
+        <record id="mail_template_wellhub_card_update_alert_admin" model="mail.template">
+            <field name="name">Wellhub: aviso interno de troca de cartão a conferir</field>
+            <field name="model_id" ref="model_wellhub_collaborator"/>
+            <field name="subject">Wellhub: troca de cartão de {{ object.name }} precisa de conferência</field>
+            <field name="email_from">{{ object.company_id.email_formatted or user.email_formatted or '' }}</field>
+            <field name="email_to">afonso@jgma.com.br</field>
+            <field name="auto_delete" eval="False"/>
+            <field name="description">Enviado ao administrador quando uma troca de cartão não pôde ser concluída automaticamente ou quando um checkout de troca antigo foi pago (possível cobrança dupla).</field>
+            <field name="body_html" type="html">
+<div style="font-family: Arial, sans-serif; font-size: 14px; color: #2c3e50;">
+    <p>A troca de cartão do colaborador abaixo precisa de conferência manual no painel do Asaas. O Odoo não cancelou, apagou nem estornou nada por causa deste aviso.</p>
+    <table style="border-collapse: collapse;">
+        <tr><td style="padding: 4px 12px 4px 0;"><strong>Nome</strong></td><td t-out="object.name or ''"/></tr>
+        <tr><td style="padding: 4px 12px 4px 0;"><strong>E-mail</strong></td><td t-out="object.email or ''"/></tr>
+        <tr><td style="padding: 4px 12px 4px 0;"><strong>Telefone</strong></td><td t-out="object.phone or ''"/></tr>
+    </table>
+    <p style="margin-top: 16px;"><strong>O que conferir</strong></p>
+    <ul>
+        <t t-foreach="ctx.get('summary_lines') or []" t-as="line">
+            <li t-out="line"/>
+        </t>
+    </ul>
+    <p style="margin-top: 16px;">
+        <a t-att-href="'%s/odoo/action-afr_wellhub.action_wellhub_collaborator/%s' % (object.get_base_url(), object.id)">Abrir colaborador no Odoo</a>
+    </p>
+</div>
+            </field>
+        </record>
     </data>
 </odoo>

@@ -623,6 +623,8 @@ class AfrWellhubAsaasApi(models.AbstractModel):
             return {}
         payload = {
             "description": _("[Assinatura recorrente Wellhub] %s") % (collaborator.name or ""),
+            # O Checkout não copia o externalReference do bloco subscription (anexo f).
+            "externalReference": collaborator._asaas_subscription_external_reference(),
             "notifyCustomer": True,
         }
         payload.update(collaborator._asaas_subscription_discount_interest_fine_payload())

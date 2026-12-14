@@ -74,6 +74,7 @@ class TestCardUpdateWebhooks(WellhubCase, MailCase):
                 self._checkout(), "CHECKOUT_PAID"
             )
         self.assertEqual(self._completed_with(), ["sub_new"])
+        self.assertEqual(self._completed_checkout_ids(), ["chk_cc"])
         self.assertEqual(self.complete.call_args.args[0], self.collab)
         self.assertEqual(self.collab.asaas_checkout_status, "PAID")
         self.assertEqual(self.collab.asaas_checkout_id, "chk_signup")
@@ -176,7 +177,12 @@ class TestCardUpdateWebhooks(WellhubCase, MailCase):
         self.complete.assert_not_called()
 
     def _admin_swap_mails(self):
-        return self._new_mails.filtered(lambda m: "trocou o cartão" in (m.subject or ""))
+        return self._new_mails.filtered(
+            lambda m: "precisa de conferência" in (m.subject or "")
+        )
+
+    def _completed_checkout_ids(self):
+        return [c.kwargs.get("checkout_id") for c in self.complete.call_args_list]
 
     def test_checkout_stale_swap_expired_ignored(self):
         """Ref ``afr_wh_cc_`` de um checkout de troca antigo expirado: nada muda."""
@@ -200,6 +206,7 @@ class TestCardUpdateWebhooks(WellhubCase, MailCase):
                 self._checkout(checkout_id="chk_cc_old", sub="sub_stale"), "CHECKOUT_PAID"
             )
         self.assertEqual(self._completed_with(), ["sub_stale"])
+        self.assertEqual(self._completed_checkout_ids(), ["chk_cc_old"])
         self.assertEqual(self.complete.call_args.args[0], self.collab)
         self.assertEqual(self.collab.asaas_checkout_status, "PAID")
         self.assertEqual(self.collab.asaas_checkout_id, "chk_signup")
@@ -234,6 +241,16 @@ class TestCardUpdateWebhooks(WellhubCase, MailCase):
         )
         self.assertEqual(len(notes), 1)
         self.assertFalse(self._paid_mails())
+        # Reenvio do mesmo webhook: sem novo aviso nem nova nota.
+        with self.mock_mail_gateway():
+            self.env["wellhub.collaborator"]._webhook_process_checkout(
+                self._checkout(checkout_id="chk_cc_old", sub="sub_stale"), "CHECKOUT_PAID"
+            )
+        self.assertFalse(self._admin_swap_mails())
+        notes = self.collab.message_ids.filtered(
+            lambda m: "chk_cc_old" in (m.body or "") and not m.subject
+        )
+        self.assertEqual(len(notes), 1)
 
     def test_checkout_completed_swap_resend_is_silent(self):
         """Reenvio do CHECKOUT_PAID da troca já concluída (assinatura dele é a vigente): nada."""
@@ -338,6 +355,7 @@ class TestCardUpdateWebhooks(WellhubCase, MailCase):
             self._payment("CONFIRMED"), "PAYMENT_CONFIRMED"
         )
         self.assertEqual(self._completed_with(), ["sub_new"])
+        self.assertEqual(self._completed_checkout_ids(), ["chk_cc"])
         self.assertTrue(
             self.env["wellhub.asaas.payment"].search([("asaas_payment_id", "=", "pay_n1")])
         )
@@ -373,4 +391,5 @@ class TestCardUpdateWebhooks(WellhubCase, MailCase):
             self._payment("CONFIRMED", checkout=""), "PAYMENT_CONFIRMED"
         )
         self.assertEqual(self._completed_with(), ["sub_new"])
+        self.assertEqual(self._completed_checkout_ids(), [None])
         self.assertEqual(self.collab.asaas_subscription_id, "sub_old")

@@ -1187,7 +1187,7 @@ class WellhubCollaborator(models.Model):
                 self.id,
             )
             return
-        self._card_update_complete(sub_id)
+        self._card_update_complete(sub_id, checkout_id=(checkout.get("id") or "").strip() or None)
 
     def _webhook_process_stale_card_update_paid(self, checkout):
         """``CHECKOUT_PAID`` de um checkout de troca deste colaborador que não é o atual.
@@ -1231,10 +1231,37 @@ class WellhubCollaborator(models.Model):
             self.id,
             sub_id or "—",
         )
-        self.message_post(body=Markup("<br/>").join(summary))
+        self._card_update_alert("paid-stale:%s" % (checkout_id or sub_id), summary)
+
+    def _card_update_alert(self, key, summary):
+        """Aviso de troca que precisa de conferência manual: nota no chatter + e-mail interno.
+
+        Uma vez por ``key``: o Asaas reenvia webhooks (e ``CHECKOUT_PAID`` e
+        ``PAYMENT_CONFIRMED`` chegam os dois), e cada reenvio não deve gerar outro aviso.
+        """
+        self.ensure_one()
+        marker = str(_("Referência do aviso: %s") % key)
+        already = self.env["mail.message"].sudo().search_count(
+            [
+                ("model", "=", self._name),
+                ("res_id", "=", self.id),
+                ("message_type", "!=", "email_outgoing"),
+                ("body", "ilike", marker),
+            ],
+            limit=1,
+        )
+        if already:
+            _logger.info(
+                "Wellhub troca de cartão: aviso %s já registrado (collaborator id=%s).",
+                key,
+                self.id,
+            )
+            return
+        lines = [str(line) for line in summary] + [marker]
+        self.message_post(body=Markup("<br/>").join(lines))
         self._send_admin_template(
-            "afr_wellhub.mail_template_wellhub_card_update_admin",
-            ctx={"summary_lines": summary},
+            "afr_wellhub.mail_template_wellhub_card_update_alert_admin",
+            ctx={"summary_lines": lines},
         )
 
     def _webhook_process_card_update_payment(self, payment):
@@ -1250,7 +1277,10 @@ class WellhubCollaborator(models.Model):
         )
         status = (payment.get("status") or "").strip().upper()
         if subscription_id and status in _ASAAS_PAYMENT_STATUSES_PAID:
-            self._card_update_complete(subscription_id)
+            self._card_update_complete(
+                subscription_id,
+                checkout_id=(payment.get("checkoutSession") or "").strip() or None,
+            )
         self._compute_wellhub_subscription_status()
 
     @api.model
@@ -2188,13 +2218,16 @@ class WellhubCollaborator(models.Model):
                 return ""
             offset += len(items)
 
-    def _card_update_subscription_is_proven_ours(self, subscription_id):
-        """Prova positiva de que ``subscription_id`` é a assinatura Wellhub deste colaborador.
+    def _card_update_subscription_is_proven_ours(self, subscription_id, checkout_id=None):
+        """Prova positiva de que ``subscription_id`` nasceu do checkout de troca deste colaborador.
 
-        Exige ``externalReference`` igual a ``afr_wh_sub_{id}`` ou descrição com «Wellhub» e,
-        quando os dois lados são conhecidos, o mesmo customer. Falha de API, 404 ou dúvida →
-        False (ao contrário de ``_asaas_subscription_is_ours``, que em dúvida aceita): a troca
-        cancela assinatura e estorna cobrança, e a conta Asaas é compartilhada com o TotalPass.
+        O Asaas grava na assinatura criada pelo Checkout o ``checkoutSession`` de origem (anexo
+        f; não copia ``externalReference``). Exige ``checkoutSession`` igual a ``checkout_id``
+        (o checkout que disparou a conclusão) ou ao ``card_update_checkout_id`` atual, assinatura
+        não removida e, quando os dois lados são conhecidos, o mesmo customer. Falha de API,
+        404 ou dúvida → False (ao contrário de ``_asaas_subscription_is_ours``, que em dúvida
+        aceita): a troca cancela assinatura e estorna cobrança, e a conta Asaas é compartilhada
+        com o TotalPass.
         """
         self.ensure_one()
         try:
@@ -2212,12 +2245,12 @@ class WellhubCollaborator(models.Model):
             return False
         if not isinstance(sub, dict) or sub.get("deleted"):
             return False
-        ext_ref = (sub.get("externalReference") or "").strip()
-        description = sub.get("description") or ""
-        if not (
-            ext_ref == self._asaas_subscription_external_reference()
-            or "Wellhub" in description
-        ):
+        allowed = {
+            (checkout_id or "").strip(),
+            (self.card_update_checkout_id or "").strip(),
+        } - {""}
+        session = (sub.get("checkoutSession") or "").strip()
+        if not session or session not in allowed:
             return False
         remote_customer = (sub.get("customer") or "").strip()
         local_customer = (self.asaas_customer_id or "").strip()
@@ -2225,7 +2258,7 @@ class WellhubCollaborator(models.Model):
             return False
         return True
 
-    def _card_update_complete(self, new_subscription_id):
+    def _card_update_complete(self, new_subscription_id, checkout_id=None):
         """Conclui a troca de cartão depois que o checkout de troca foi pago (spec §5).
 
         Idempotente: sem troca pendente não faz nada (o Asaas reenvia webhooks, e
@@ -2255,7 +2288,7 @@ class WellhubCollaborator(models.Model):
             )
             return
 
-        if not self._card_update_subscription_is_proven_ours(new):
+        if not self._card_update_subscription_is_proven_ours(new, checkout_id=checkout_id):
             note = _(
                 "Troca de cartão não concluída automaticamente: não foi possível confirmar "
                 "que a assinatura %s é do Wellhub — conferir no Asaas."
@@ -2271,11 +2304,16 @@ class WellhubCollaborator(models.Model):
                 str(_("Assinatura antiga (mantida): %s") % (old or "—")),
                 str(_("Cobrança que motivou a troca: %s") % (old_payment_id or "—")),
             ]
-            self.message_post(body=Markup("<br/>").join(summary))
-            self._send_admin_template(
-                "afr_wellhub.mail_template_wellhub_card_update_admin",
-                ctx={"summary_lines": summary},
-            )
+            if checkout_id or self.card_update_checkout_id:
+                summary.append(
+                    str(
+                        _("Checkout de troca: %s")
+                        % (checkout_id or self.card_update_checkout_id)
+                    )
+                )
+            # Por assinatura: CHECKOUT_PAID e PAYMENT_CONFIRMED (com ou sem checkout id)
+            # chegam para a mesma assinatura nova.
+            self._card_update_alert("unproven:%s" % new, summary)
             return
 
         api_asaas = self.env["afr.wellhub.asaas.api"]

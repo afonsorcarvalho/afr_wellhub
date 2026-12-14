@@ -201,3 +201,7 @@ porte para o TotalPass. No erp2: deploy com envio automático desligado → rela
   Id inexistente → 404.
 - Extra: `GET /v3/payments` sem `subscription`/`customer` lista a conta inteira — nunca chamar `payments_list`
   com os dois filtros vazios.
+- (f) Assinatura criada pelo Checkout traz `checkoutSession` = id do checkout que a criou, e **todas** as cobranças dela
+  trazem o mesmo `checkoutSession`. O Asaas **não** copia `externalReference` do bloco `subscription` do checkout
+  (assinatura Wellhub de maio: `externalReference: null`); a descrição só existe por causa do PUT pós-pagamento.
+  Prova de dono da assinatura nova na troca = `checkoutSession` da assinatura igual ao checkout de troca.
