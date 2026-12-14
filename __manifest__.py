@@ -22,6 +22,7 @@
         "views/wellhub_asaas_payment_views.xml",
         "views/wellhub_collaborator_views.xml",
         "views/res_config_settings_views.xml",
+        "views/asaas_reconcile_wizard_views.xml",
         "views/menus.xml",
         "views/portal_wellhub_templates.xml",
         "data/website_menu.xml",

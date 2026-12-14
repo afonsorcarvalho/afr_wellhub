@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_wellhub_asaas_reconcile_wizard_form" model="ir.ui.view">
+        <field name="name">wellhub.asaas.reconcile.wizard.form</field>
+        <field name="model">wellhub.asaas.reconcile.wizard</field>
+        <field name="arch" type="xml">
+            <form string="Conferir com Asaas">
+                <p class="text-muted">
+                    Relatório somente leitura (apenas consultas ao Asaas). «Aplicar correções»
+                    grava o status remoto da assinatura no Odoo e ressincroniza as cobranças;
+                    nada é alterado no Asaas.
+                </p>
+                <field name="rows_json" invisible="1"/>
+                <group>
+                    <field name="divergent_count"/>
+                </group>
+                <field name="report_html" widget="html" readonly="1"/>
+                <footer>
+                    <button name="action_apply" type="object" string="Aplicar correções"
+                            class="btn-primary" invisible="divergent_count == 0"
+                            confirm="Aplicar as correções no Odoo?"/>
+                    <button string="Fechar" class="btn-secondary" special="cancel"/>
+                </footer>
+            </form>
+        </field>
+    </record>
+
+    <record id="action_wellhub_asaas_reconcile_wizard" model="ir.actions.act_window">
+        <field name="name">Conferir com Asaas</field>
+        <field name="res_model">wellhub.asaas.reconcile.wizard</field>
+        <field name="view_mode">form</field>
+        <field name="target">new</field>
+    </record>
+</odoo>

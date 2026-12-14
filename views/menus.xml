@@ -21,4 +21,19 @@
         sequence="20"
         groups="afr_wellhub.group_afr_wellhub_manager"
     />
+    <menuitem
+        id="menu_wellhub_config"
+        name="Configuração"
+        parent="menu_afr_wellhub_root"
+        sequence="90"
+        groups="afr_wellhub.group_afr_wellhub_manager"
+    />
+    <menuitem
+        id="menu_wellhub_asaas_reconcile"
+        name="Conferir com Asaas"
+        parent="menu_wellhub_config"
+        action="action_wellhub_asaas_reconcile_wizard"
+        sequence="10"
+        groups="afr_wellhub.group_afr_wellhub_manager"
+    />
 </odoo>

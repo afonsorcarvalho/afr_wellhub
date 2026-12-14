@@ -676,6 +676,86 @@ class WellhubCollaborator(models.Model):
         )
         return checkout_url
 
+    def _asaas_reconcile_collect(self):
+        """Compara Odoo x Asaas (SOMENTE GET; não altera nada no Odoo nem no Asaas).
+
+        Opera sobre o recordset ou, se vazio, sobre todos os colaboradores com assinatura.
+        Devolve uma linha por colaborador (ver chaves abaixo).
+        """
+        api = self.env["afr.wellhub.asaas.api"]
+        recs = self or self.search([("asaas_subscription_id", "!=", False)])
+        rows = []
+        for rec in recs:
+            sub_id = (rec.asaas_subscription_id or "").strip()
+            if not sub_id:
+                continue
+            remote_status = api.subscription_fetch_status(sub_id)
+            diffs = []
+            for pay in rec.payment_ids.filtered(
+                lambda p: (p.status or "").upper() in ("OVERDUE", "PENDING")
+            ):
+                local = (pay.status or "").upper()
+                data = api._request(
+                    "GET", f"/v3/payments/{pay.asaas_payment_id}", allow_404=True
+                )
+                if data is None:
+                    remote = "ABSENT"
+                elif data.get("deleted"):
+                    # Cobrança removida mantém o status anterior: checar deleted antes de status.
+                    remote = "DELETED"
+                else:
+                    remote = (data.get("status") or "").upper()
+                if remote != local:
+                    diffs.append(
+                        {
+                            "payment_id": pay.asaas_payment_id,
+                            "local_status": local,
+                            "remote_status": remote,
+                        }
+                    )
+            rows.append(
+                {
+                    "collaborator_id": rec.id,
+                    "name": rec.name,
+                    "local_subscription_id": sub_id,
+                    "remote_status": remote_status,
+                    "payment_diffs": diffs,
+                    "divergent": remote_status != "ACTIVE" or bool(diffs),
+                }
+            )
+        return rows
+
+    @api.model
+    def _asaas_reconcile_apply(self, rows):
+        """Aplica as linhas divergentes: grava o status remoto e ressincroniza cobranças.
+
+        Não chama POST/PUT/DELETE no Asaas (a sincronização só faz GET).
+        """
+        for row in rows or []:
+            if not row.get("divergent"):
+                continue
+            rec = self.browse(row.get("collaborator_id")).exists()
+            if not rec:
+                continue
+            rec = rec.with_context(afr_wellhub_skip_asaas_sync=True)
+            rec.write({"asaas_subscription_remote_status": row.get("remote_status")})
+            try:
+                with self.env.cr.savepoint():
+                    rec._sync_payments_from_asaas_impl()
+            except Exception as exc:
+                _logger.warning(
+                    "Reconcile: sync de cobranças falhou para colaborador %s: %s",
+                    rec.id,
+                    exc,
+                )
+                rec.message_post(
+                    body=_(
+                        "Conferência com Asaas: status remoto gravado (%(st)s), mas a "
+                        "sincronização das cobranças falhou: %(err)s"
+                    )
+                    % {"st": row.get("remote_status"), "err": exc}
+                )
+
     def _sync_payments_from_asaas_impl(self):
         """Atualiza espelhos e status das cobranças via GET /v3/payments (sem UI)."""
         api = self.env["afr.wellhub.asaas.api"]
