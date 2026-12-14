@@ -35,6 +35,13 @@ class ResConfigSettings(models.TransientModel):
         help="Destinatário dos avisos internos (pagamento da inscrição, mais de uma mensalidade "
         "em aberto). Vazio = usa o destinatário do próprio modelo de e-mail.",
     )
+    wellhub_dunning_auto_send = fields.Boolean(
+        string="Wellhub: enviar e-mail de regularização automaticamente",
+        config_parameter="afr_wellhub.dunning_auto_send",
+        help="Quando ligado, o cron horário envia ao colaborador inadimplente o e-mail com os "
+        "links para pagar a mensalidade ou trocar o cartão, no máximo uma vez por cobrança. "
+        "O webhook do Asaas só antecipa o cron. Desligado por padrão.",
+    )
     wellhub_default_subscription_value = fields.Float(
         string="Valor padrão da assinatura",
         default=0.0,

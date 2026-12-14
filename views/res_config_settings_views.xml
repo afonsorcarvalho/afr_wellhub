@@ -34,6 +34,12 @@
                         >
                             <field name="wellhub_admin_notification_email"/>
                         </setting>
+                        <setting
+                            string="E-mail de regularização automático"
+                            help="Envia ao colaborador inadimplente o e-mail para pagar a mensalidade ou trocar o cartão, no máximo uma vez por cobrança. Roda no cron horário; o webhook do Asaas só o antecipa."
+                        >
+                            <field name="wellhub_dunning_auto_send"/>
+                        </setting>
                     </block>
                     <block title="Assinaturas (padrão)">
                         <setting string="Valor mensal padrão">

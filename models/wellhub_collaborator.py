@@ -17,6 +17,11 @@ _logger = logging.getLogger(__name__)
 # Status de cobrança Asaas considerados pagos (documentação; eventos PAYMENT_CONFIRMED / RECEIVED).
 _ASAAS_PAYMENT_STATUSES_PAID = frozenset({"RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"})
 
+# Eventos do webhook que agendam o envio automático do e-mail de regularização.
+_DUNNING_TRIGGER_EVENTS = frozenset(
+    {"PAYMENT_CREDIT_CARD_CAPTURE_REFUSED", "PAYMENT_OVERDUE"}
+)
+
 
 class WellhubCollaborator(models.Model):
     _name = "wellhub.collaborator"
@@ -866,8 +871,21 @@ class WellhubCollaborator(models.Model):
         }
 
     @api.model
-    def _webhook_process_payment(self, payment):
+    def _dunning_auto_enabled(self):
+        """True se o envio automático do e-mail de regularização está ligado nos ajustes."""
+        value = (
+            self.env["ir.config_parameter"]
+            .sudo()
+            .get_param("afr_wellhub.dunning_auto_send", "False")
+        )
+        return value in ("1", "true", "True")
+
+    @api.model
+    def _webhook_process_payment(self, payment, event=None):
         """Localiza colaborador pelo customer/subscription/checkout Asaas e atualiza wellhub.asaas.payment.
+
+        Com ``event`` de cobrança em atraso/recusada na assinatura atual e o envio automático
+        ligado, só agenda o cron horário: o envio (Asaas + e-mail) nunca roda dentro do webhook.
 
         A ordem de fallback (subscription → customer → checkoutSession) protege contra
         divergência: no fluxo via Checkout o customer criado pelo Asaas pode não bater com
@@ -951,6 +969,22 @@ class WellhubCollaborator(models.Model):
             payment, collab
         )
         collab._compute_wellhub_subscription_status()
+        if (
+            event in _DUNNING_TRIGGER_EVENTS
+            and subscription_id
+            and subscription_id == (collab.asaas_subscription_id or "")
+            and self._dunning_auto_enabled()
+        ):
+            try:
+                with self.env.cr.savepoint():
+                    self.env.ref(
+                        "afr_wellhub.ir_cron_sync_asaas_payments"
+                    ).sudo()._trigger()
+            except Exception:
+                _logger.exception(
+                    "Wellhub webhook payment: falha ao agendar o cron (collaborator id=%s).",
+                    collab.id,
+                )
 
     @api.model
     def _asaas_subscription_is_ours(self, subscription_id):
@@ -1280,6 +1314,7 @@ class WellhubCollaborator(models.Model):
                 ("asaas_subscription_id", "!=", False),
             ]
         )
+        auto_dunning = self._dunning_auto_enabled()
         for rec in candidates:
             try:
                 rec._sync_payments_from_asaas_impl()
@@ -1288,6 +1323,23 @@ class WellhubCollaborator(models.Model):
                     "Cron Asaas: atualização de cobranças ignorada para colaborador id=%s",
                     rec.id,
                 )
+            if auto_dunning and rec.is_delinquent:
+                # Savepoint: a falha de um colaborador (e-mail + marca) não desfaz nem bloqueia
+                # os demais; o commit por colaborador preserva os envios já marcados.
+                try:
+                    with self.env.cr.savepoint():
+                        rec._dunning_send()
+                except Exception:
+                    _logger.exception(
+                        "Cron Asaas: falha no e-mail de regularização do colaborador id=%s",
+                        rec.id,
+                    )
+                self._cron_commit()
+
+    @api.model
+    def _cron_commit(self):
+        """Commit por colaborador no cron (isolado para os testes darem patch)."""
+        self.env.cr.commit()
 
     @api.model
     def _portal_valid_billing_types(self):

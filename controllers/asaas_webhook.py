@@ -112,7 +112,7 @@ class AfrWellhubAsaasWebhook(http.Controller):
 
         try:
             request.env["wellhub.collaborator"].sudo()._webhook_process_payment(
-                payment
+                payment, event
             )
         except Exception:
             _logger.exception("Asaas webhook: falha ao processar pagamento.")
