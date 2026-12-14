@@ -6,3 +6,4 @@ from . import test_dunning
 from . import test_dunning_triggers
 from . import test_card_update_start
 from . import test_card_update_complete
+from . import test_card_update_webhooks

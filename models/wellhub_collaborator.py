@@ -973,6 +973,20 @@ class WellhubCollaborator(models.Model):
         checkout_session_id = (payment.get("checkoutSession") or "").strip()
         Collab = self.sudo()
         collab = Collab.browse()
+        # Cobrança da assinatura nova de uma troca de cartão em andamento: antes de qualquer
+        # fallback, para que a nova assinatura nunca seja adotada por "descoberta" enquanto
+        # não está paga (cartão recusado mantém a antiga).
+        if checkout_session_id:
+            swap_collab = Collab.search(
+                [
+                    ("card_update_pending", "=", True),
+                    ("card_update_checkout_id", "=", checkout_session_id),
+                ],
+                limit=1,
+            )
+            if swap_collab:
+                swap_collab._webhook_process_card_update_payment(payment)
+                return
         if subscription_id:
             collab = Collab.search(
                 [("asaas_subscription_id", "=", subscription_id)], limit=1
@@ -1061,6 +1075,69 @@ class WellhubCollaborator(models.Model):
                     collab.id,
                 )
 
+    def _webhook_process_card_update_checkout(self, checkout, event):
+        """Evento do checkout de troca de cartão atual (``card_update_checkout_id``).
+
+        ``CHECKOUT_PAID`` conclui a troca com a assinatura criada por este checkout;
+        expirado/cancelado libera o link para que o próximo clique crie um checkout novo
+        (a troca continua pendente). Não mexe em ``asaas_checkout_*`` nem ``signup_*``.
+        """
+        self.ensure_one()
+        if event in ("CHECKOUT_EXPIRED", "CHECKOUT_CANCELED"):
+            self.with_context(afr_wellhub_skip_asaas_sync=True).write(
+                {
+                    "card_update_checkout_id": False,
+                    "card_update_checkout_url": False,
+                    "card_update_checkout_expires_at": False,
+                    "card_update_started_at": False,
+                }
+            )
+            return
+        if event != "CHECKOUT_PAID" or not self.card_update_pending:
+            return
+        sub_obj = checkout.get("subscription")
+        sub_id = ""
+        if isinstance(sub_obj, dict):
+            sub_id = (sub_obj.get("id") or "").strip()
+        if not sub_id:
+            old = (self.card_update_old_subscription_id or self.asaas_subscription_id or "")
+            exclude = self._retired_subscription_ids() | ({old.strip()} - {""})
+            api = self.env["afr.wellhub.asaas.api"]
+            customer = (checkout.get("customer") or "").strip() or self.asaas_customer_id
+            sub_id = (
+                api.subscription_find_by_external_reference(
+                    self._asaas_subscription_external_reference(), exclude_ids=exclude
+                )
+                or api.subscription_find_latest_for_customer(customer, exclude_ids=exclude)
+                or ""
+            )
+        if not sub_id:
+            # A cobrança paga da nova assinatura (PAYMENT_CONFIRMED) também conclui a troca.
+            _logger.warning(
+                "Asaas webhook checkout: troca de cartão paga sem assinatura nova localizada "
+                "(checkout=%s, collaborator id=%s).",
+                checkout.get("id"),
+                self.id,
+            )
+            return
+        self._card_update_complete(sub_id)
+
+    def _webhook_process_card_update_payment(self, payment):
+        """Cobrança gerada pelo checkout de troca: espelha e, se paga, conclui a troca.
+
+        Não grava ``asaas_subscription_id``: quem adota a nova assinatura é só
+        ``_card_update_complete``.
+        """
+        self.ensure_one()
+        subscription_id = (payment.get("subscription") or "").strip()
+        self.env["wellhub.asaas.payment"].sudo().upsert_from_asaas_payment_dict(
+            payment, self
+        )
+        status = (payment.get("status") or "").strip().upper()
+        if subscription_id and status in _ASAAS_PAYMENT_STATUSES_PAID:
+            self._card_update_complete(subscription_id)
+        self._compute_wellhub_subscription_status()
+
     @api.model
     def _asaas_subscription_is_ours(self, subscription_id):
         """True se a assinatura Asaas pertence ao Wellhub (externalReference ``afr_wh_*`` ou
@@ -1089,8 +1166,9 @@ class WellhubCollaborator(models.Model):
     def _webhook_process_checkout(self, checkout, event):
         """Atualiza status do checkout local e, em CHECKOUT_PAID, vincula asaas_subscription_id.
 
-        Localiza o colaborador por `externalReference` (formato `afr_wh_co_{id}`); fallback por
-        `asaas_checkout_id` igual a `checkout.id`. Quando o evento for `CHECKOUT_PAID`, tenta extrair
+        Localiza o colaborador por `externalReference` (`afr_wh_co_{id}` ou, troca de cartão,
+        `afr_wh_cc_{id}`); fallback por `asaas_checkout_id`/`card_update_checkout_id` igual a
+        `checkout.id`. O checkout de troca atual segue para `_webhook_process_card_update_checkout`. Quando o evento for `CHECKOUT_PAID`, tenta extrair
         `subscription.id` do payload e, se ausente, faz GET /v3/subscriptions filtrando pela
         externalReference da assinatura (`afr_wh_sub_{id}`).
         """
@@ -1101,7 +1179,8 @@ class WellhubCollaborator(models.Model):
             return
         ext_ref = (checkout.get("externalReference") or "").strip()
         collab = self.browse()
-        if ext_ref.startswith("afr_wh_co_"):
+        is_swap_ref = ext_ref.startswith("afr_wh_cc_")
+        if ext_ref.startswith("afr_wh_co_") or is_swap_ref:
             try:
                 collab_id = int(ext_ref.split("_")[-1])
             except (TypeError, ValueError):
@@ -1110,7 +1189,12 @@ class WellhubCollaborator(models.Model):
                 collab = self.sudo().browse(collab_id).exists()
         if not collab:
             collab = self.sudo().search(
-                [("asaas_checkout_id", "=", checkout_id)], limit=1
+                [
+                    "|",
+                    ("asaas_checkout_id", "=", checkout_id),
+                    ("card_update_checkout_id", "=", checkout_id),
+                ],
+                limit=1,
             )
         if not collab:
             _logger.warning(
@@ -1118,6 +1202,21 @@ class WellhubCollaborator(models.Model):
                 event,
                 checkout_id,
                 ext_ref or "—",
+            )
+            return
+
+        # Checkout de troca de cartão: caminho próprio, nunca toca o estado da inscrição.
+        if checkout_id == (collab.card_update_checkout_id or ""):
+            collab._webhook_process_card_update_checkout(checkout, event)
+            return
+        if is_swap_ref:
+            _logger.warning(
+                "Asaas webhook checkout: checkout de troca %s não é o atual de collaborator "
+                "id=%s (atual=%s); ignorado. event=%s",
+                checkout_id,
+                collab.id,
+                collab.card_update_checkout_id or "—",
+                event,
             )
             return
 
