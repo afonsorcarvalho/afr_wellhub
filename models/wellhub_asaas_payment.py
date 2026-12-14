@@ -55,6 +55,13 @@ class WellhubAsaasPayment(models.Model):
     invoice_url = fields.Char(string="URL fatura")
     bank_slip_url = fields.Char(string="URL boleto")
     confirmation_date = fields.Date(string="Data de confirmação")
+    dunning_email_sent_at = fields.Datetime(
+        string="E-mail de regularização enviado em",
+        copy=False,
+        readonly=True,
+        help="Quando o e-mail de regularização cobrindo esta cobrança foi enfileirado. "
+        "Impede o reenvio automático; o botão manual ignora a marca.",
+    )
 
     _sql_constraints = [
         (

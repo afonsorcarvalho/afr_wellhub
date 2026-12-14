@@ -138,6 +138,18 @@ class WellhubCollaborator(models.Model):
         help="Último status visto no Asaas para a assinatura atual: ACTIVE, INACTIVE, EXPIRED, "
         "DELETED ou NOT_FOUND. Vazio = ainda não consultado (não afeta a adimplência).",
     )
+    card_update_token = fields.Char(
+        string="Token de troca de cartão",
+        copy=False,
+        index=True,
+        groups="afr_wellhub.group_afr_wellhub_manager",
+        help="Gerado ao enviar o e-mail de regularização; abre a página de troca de cartão.",
+    )
+    card_update_token_expiry = fields.Datetime(
+        string="Validade do token de troca de cartão",
+        copy=False,
+        groups="afr_wellhub.group_afr_wellhub_manager",
+    )
     asaas_retired_subscription_ids = fields.Char(
         string="Assinaturas aposentadas",
         readonly=True,
@@ -1073,25 +1085,169 @@ class WellhubCollaborator(models.Model):
                     collab.id,
                 )
 
-    def _send_checkout_paid_admin_notification(self):
-        """Envia aviso interno de pagamento do checkout de inscrição. Falha não bloqueia webhook."""
-        template = self.env.ref(
-            "afr_wellhub.mail_template_wellhub_checkout_paid_admin",
-            raise_if_not_found=False,
-        )
+    def _send_admin_template(self, xmlid, ctx=None):
+        """Envia um template de aviso interno para cada colaborador do recordset.
+
+        Usa ``afr_wellhub.admin_notification_email`` como destinatário quando preenchido (senão
+        vale o ``email_to`` do template). Enfileira (``force_send=False``): o ``mail.mail`` entra
+        no mesmo commit da transação chamadora. Falha é registrada e nunca levantada.
+        """
+        template = self.env.ref(xmlid, raise_if_not_found=False)
         if not template:
-            _logger.warning(
-                "Template afr_wellhub.mail_template_wellhub_checkout_paid_admin não encontrado."
-            )
+            _logger.warning("Template %s não encontrado.", xmlid)
             return
+        email_to = (
+            self.env["ir.config_parameter"].sudo().get_param(
+                "afr_wellhub.admin_notification_email", ""
+            )
+            or ""
+        ).strip()
+        email_values = {"email_to": email_to} if email_to else None
+        template = template.sudo().with_context(**(ctx or {}))
         for rec in self:
             try:
-                template.sudo().send_mail(rec.id, force_send=True)
+                with self.env.cr.savepoint():
+                    template.send_mail(
+                        rec.id, force_send=False, email_values=email_values
+                    )
             except Exception:
                 _logger.exception(
-                    "Wellhub: falha ao enviar aviso de checkout pago (collaborator id=%s).",
+                    "Wellhub: falha ao enviar o template %s (collaborator id=%s).",
+                    xmlid,
                     rec.id,
                 )
+
+    def _send_checkout_paid_admin_notification(self):
+        """Envia aviso interno de pagamento do checkout de inscrição. Falha não bloqueia webhook."""
+        self._send_admin_template(
+            "afr_wellhub.mail_template_wellhub_checkout_paid_admin"
+        )
+
+    # ------------------------------------------------------------------
+    # E-mail de regularização (cobrança em aberto)
+    # ------------------------------------------------------------------
+
+    def _dunning_open_payment_records(self):
+        """Cobranças em aberto da assinatura atual, só no espelho local, por vencimento.
+
+        Com ``dunning_payment_ids`` no contexto (definido por ``_dunning_send``), restringe a esse
+        conjunto: o e-mail lista exatamente o que a última leitura do Asaas considerou em aberto.
+        """
+        self.ensure_one()
+        sub_id = (self.asaas_subscription_id or "").strip()
+        if not sub_id:
+            return self.env["wellhub.asaas.payment"]
+        today = fields.Date.context_today(self)
+        records = self.payment_ids.filtered(
+            lambda p: (p.asaas_subscription_id or "").strip() == sub_id
+            and (
+                (p.status or "").upper() == "OVERDUE"
+                or (
+                    (p.status or "").upper() == "PENDING"
+                    and p.due_date
+                    and p.due_date <= today
+                )
+            )
+        )
+        only_ids = self.env.context.get("dunning_payment_ids")
+        if only_ids is not None:
+            records = records.filtered(lambda p: p.id in only_ids)
+        return records.sorted(lambda p: (p.due_date or fields.Date.today(), p.id))
+
+    def _card_update_url(self):
+        self.ensure_one()
+        return "%s/afr_wellhub/cartao?token=%s" % (
+            self.get_base_url(),
+            self.card_update_token or "",
+        )
+
+    def _dunning_evaluate(self):
+        """Guarda do e-mail de regularização: relê o Asaas e espelha o que está em aberto.
+
+        Grava ``asaas_subscription_remote_status`` e faz upsert das cobranças em aberto. Erro de
+        transporte/5xx do Asaas propaga (``UserError``) sem gravar nada.
+
+        :return: ``{"state": "inactive"|"none"|"single"|"multiple", "payments": recordset}``
+        """
+        self.ensure_one()
+        Payment = self.env["wellhub.asaas.payment"]
+        sub_id = (self.asaas_subscription_id or "").strip()
+        if not sub_id:
+            return {"state": "inactive", "payments": Payment}
+        api = self.env["afr.wellhub.asaas.api"]
+        remote = api.subscription_fetch_status(sub_id)
+        open_items = api.subscription_open_payments(sub_id) if remote == "ACTIVE" else []
+        self.with_context(afr_wellhub_skip_asaas_sync=True).write(
+            {"asaas_subscription_remote_status": remote}
+        )
+        if remote != "ACTIVE":
+            return {"state": "inactive", "payments": Payment}
+        payments = Payment
+        for item in open_items:
+            payments |= Payment.upsert_from_asaas_payment_dict(item, self)
+        payments = payments.sorted(lambda p: (p.due_date or fields.Date.today(), p.id))
+        count = len(payments)
+        state = "none" if count == 0 else "single" if count == 1 else "multiple"
+        return {"state": state, "payments": payments}
+
+    def _dunning_send(self, force=False):
+        """Avalia no Asaas e envia o e-mail de regularização, no máximo uma vez por cobrança.
+
+        :return: o ``state`` de ``_dunning_evaluate`` ou ``"already_sent"``.
+        """
+        self.ensure_one()
+        result = self._dunning_evaluate()
+        state, payments = result["state"], result["payments"]
+        if state in ("inactive", "none"):
+            return state
+        if not force and all(p.dunning_email_sent_at for p in payments):
+            return "already_sent"
+        template = self.env.ref("afr_wellhub.mail_template_wellhub_dunning")
+        collab_sudo = self.sudo()
+        if state == "single":
+            collab_sudo.with_context(afr_wellhub_skip_asaas_sync=True).write(
+                {
+                    "card_update_token": secrets.token_urlsafe(32),
+                    "card_update_token_expiry": fields.Datetime.now()
+                    + timedelta(days=7),
+                }
+            )
+        else:
+            # Com 2+ em aberto a troca de cartão não é oferecida: invalida link antigo.
+            collab_sudo.with_context(afr_wellhub_skip_asaas_sync=True).write(
+                {"card_update_token": False, "card_update_token_expiry": False}
+            )
+        template.sudo().with_context(
+            dunning_payment_ids=payments.ids
+        ).send_mail(self.id, force_send=False)
+        if state == "multiple":
+            collab_sudo._send_admin_template(
+                "afr_wellhub.mail_template_wellhub_dunning_admin",
+                ctx={"dunning_payment_ids": payments.ids},
+            )
+        payments.sudo().write({"dunning_email_sent_at": fields.Datetime.now()})
+        return state
+
+    def action_send_dunning_email(self):
+        """Botão do gestor: reavalia no Asaas e reenvia o e-mail (token novo)."""
+        self.ensure_one()
+        state = self._dunning_send(force=True)
+        if state == "inactive":
+            raise UserError(
+                _("A assinatura não está ativa no Asaas. Rode «Conferir com Asaas».")
+            )
+        if state == "none":
+            raise UserError(_("Não há mensalidade em aberto no Asaas."))
+        return {
+            "type": "ir.actions.client",
+            "tag": "display_notification",
+            "params": {
+                "title": _("Asaas"),
+                "message": _("E-mail de regularização enviado."),
+                "type": "success",
+                "sticky": False,
+            },
+        }
 
     def action_sync_wellhub_api(self):
         """Placeholder para integração futura com API Wellhub (sem documentação no escopo atual)."""

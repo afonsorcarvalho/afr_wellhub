@@ -29,6 +29,12 @@ class ResConfigSettings(models.TransientModel):
         help="Base dos callbacks do checkout Asaas (sucesso/cancelado/expirado). Quando vazio, "
         "usa web.base.url. O Asaas recusa localhost; use um domínio público (ex.: túnel) em testes locais.",
     )
+    wellhub_admin_notification_email = fields.Char(
+        string="Wellhub: e-mail dos avisos internos",
+        config_parameter="afr_wellhub.admin_notification_email",
+        help="Destinatário dos avisos internos (pagamento da inscrição, mais de uma mensalidade "
+        "em aberto). Vazio = usa o destinatário do próprio modelo de e-mail.",
+    )
     wellhub_default_subscription_value = fields.Float(
         string="Valor padrão da assinatura",
         default=0.0,

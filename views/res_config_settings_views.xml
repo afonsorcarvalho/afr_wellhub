@@ -28,6 +28,12 @@
                         <setting string="Timeout HTTP (segundos)">
                             <field name="wellhub_asaas_timeout"/>
                         </setting>
+                        <setting
+                            string="E-mail dos avisos internos"
+                            help="Recebe o aviso de pagamento da inscrição e o aviso de mais de uma mensalidade em aberto. Vazio usa o destinatário do modelo de e-mail."
+                        >
+                            <field name="wellhub_admin_notification_email"/>
+                        </setting>
                     </block>
                     <block title="Assinaturas (padrão)">
                         <setting string="Valor mensal padrão">

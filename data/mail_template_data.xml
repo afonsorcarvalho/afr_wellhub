@@ -109,5 +109,95 @@
 </div>
             </field>
         </record>
+
+        <record id="mail_template_wellhub_dunning" model="mail.template">
+            <field name="name">Wellhub: mensalidade em aberto (regularização)</field>
+            <field name="model_id" ref="model_wellhub_collaborator"/>
+            <field name="subject">Sua mensalidade Wellhub está em aberto</field>
+            <field name="email_from">{{ object.company_id.email_formatted or user.email_formatted or '' }}</field>
+            <field name="email_to">{{ object.email }}</field>
+            <field name="description">Enviado ao colaborador com mensalidade em aberto: pagar a fatura ou trocar o cartão.</field>
+            <field name="body_html" type="html">
+<t t-set="open_payments" t-value="object._dunning_open_payment_records()"/>
+<div style="font-family: Arial, sans-serif; font-size: 14px; color: #2c3e50; max-width: 600px; margin: 0 auto;">
+    <p>Olá <strong><t t-out="object.name or ''"/></strong>,</p>
+    <p>Não conseguimos receber a mensalidade do seu benefício Wellhub.</p>
+
+    <div style="border: 1px solid #e8eef2; border-radius: 6px; padding: 16px; margin: 20px 0;">
+        <h3 style="margin: 0 0 8px 0;">Seu cartão está ok?</h3>
+        <p style="margin: 0 0 12px 0;">Se foi só um problema pontual, pague a fatura em aberto. Sua assinatura continua a mesma.</p>
+        <t t-foreach="open_payments" t-as="pay">
+            <p style="margin: 0 0 12px 0;">
+                Vencimento <t t-out="pay.due_date and pay.due_date.strftime('%d/%m/%Y') or ''"/>
+                &#8212; R$ <t t-out="'%.2f' % (pay.value or 0.0)"/><br/>
+                <a t-att-href="pay.invoice_url"
+                   style="background: #714B67; color: #fff; padding: 10px 24px; text-decoration: none; border-radius: 6px; display: inline-block; font-weight: 600; margin-top: 6px;">Pagar a fatura</a>
+            </p>
+        </t>
+    </div>
+
+    <t t-if="len(open_payments) == 1">
+        <div style="border: 1px solid #e8eef2; border-radius: 6px; padding: 16px; margin: 20px 0;">
+            <h3 style="margin: 0 0 8px 0;">Seu cartão expirou, foi bloqueado ou foi trocado?</h3>
+            <p style="margin: 0 0 12px 0;">Cadastre o cartão novo. A fatura em aberto é paga nele e as próximas mensalidades passam a ser cobradas nele.</p>
+            <p style="margin: 0 0 8px 0;">
+                <a t-att-href="object._card_update_url()"
+                   style="background: #714B67; color: #fff; padding: 10px 24px; text-decoration: none; border-radius: 6px; display: inline-block; font-weight: 600;">Trocar meu cartão</a>
+            </p>
+            <p style="margin: 0; font-size: 12px; color: #777;">Link válido por 7 dias.</p>
+        </div>
+    </t>
+    <t t-else="">
+        <div style="border: 1px solid #e8eef2; border-radius: 6px; padding: 16px; margin: 20px 0;">
+            <p style="margin: 0 0 8px 0;">Você tem mais de uma mensalidade em aberto. Para trocar o cartão, fale com a empresa:</p>
+            <p style="margin: 0;">
+                <t t-if="object.company_id.email"><t t-out="object.company_id.email"/></t>
+                <t t-if="object.company_id.email and object.company_id.phone"> &#8226; </t>
+                <t t-if="object.company_id.phone"><t t-out="object.company_id.phone"/></t>
+            </p>
+        </div>
+    </t>
+
+    <p style="margin-top: 24px; font-size: 12px; color: #777;">
+        <t t-out="object.company_id.name or ''"/>
+    </p>
+</div>
+            </field>
+        </record>
+
+        <record id="mail_template_wellhub_dunning_admin" model="mail.template">
+            <field name="name">Wellhub: aviso interno de mais de uma mensalidade em aberto</field>
+            <field name="model_id" ref="model_wellhub_collaborator"/>
+            <field name="subject">Wellhub: {{ object.name }} tem mais de uma mensalidade em aberto</field>
+            <field name="email_from">{{ object.company_id.email_formatted or user.email_formatted or '' }}</field>
+            <field name="email_to">afonso@jgma.com.br</field>
+            <field name="auto_delete" eval="False"/>
+            <field name="description">Enviado ao administrador quando o colaborador tem 2 ou mais mensalidades em aberto (a troca de cartão não é oferecida).</field>
+            <field name="body_html" type="html">
+<div style="font-family: Arial, sans-serif; font-size: 14px; color: #2c3e50;">
+    <p>O colaborador abaixo tem mais de uma mensalidade em aberto no Asaas. O e-mail enviado a ele não oferece a troca de cartão; ele foi orientado a falar com a empresa.</p>
+    <table style="border-collapse: collapse;">
+        <tr><td style="padding: 4px 12px 4px 0;"><strong>Nome</strong></td><td t-out="object.name or ''"/></tr>
+        <tr><td style="padding: 4px 12px 4px 0;"><strong>E-mail</strong></td><td t-out="object.email or ''"/></tr>
+        <tr><td style="padding: 4px 12px 4px 0;"><strong>Telefone</strong></td><td t-out="object.phone or ''"/></tr>
+        <tr><td style="padding: 4px 12px 4px 0;"><strong>Assinatura Asaas</strong></td><td t-out="object.asaas_subscription_id or '—'"/></tr>
+    </table>
+    <p style="margin-top: 16px;"><strong>Cobranças em aberto</strong></p>
+    <ul>
+        <t t-foreach="object._dunning_open_payment_records()" t-as="pay">
+            <li>
+                <t t-out="pay.asaas_payment_id"/> &#8212; vencimento
+                <t t-out="pay.due_date and pay.due_date.strftime('%d/%m/%Y') or ''"/>,
+                R$ <t t-out="'%.2f' % (pay.value or 0.0)"/>
+                (<a t-att-href="pay.invoice_url">fatura</a>)
+            </li>
+        </t>
+    </ul>
+    <p style="margin-top: 16px;">
+        <a t-att-href="'%s/odoo/action-afr_wellhub.action_wellhub_collaborator/%s' % (object.get_base_url(), object.id)">Abrir colaborador no Odoo</a>
+    </p>
+</div>
+            </field>
+        </record>
     </data>
 </odoo>

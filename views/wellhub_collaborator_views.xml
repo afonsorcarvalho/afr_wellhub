@@ -40,6 +40,16 @@
                         groups="afr_wellhub.group_afr_wellhub_manager"
                     />
                     <button
+                        name="action_send_dunning_email"
+                        type="object"
+                        string="Enviar e-mail de regularização"
+                        class="btn-secondary"
+                        invisible="not is_delinquent"
+                        groups="afr_wellhub.group_afr_wellhub_manager"
+                        confirm="Reler o Asaas e enviar ao colaborador o e-mail de regularização da mensalidade em aberto?"
+                        help="Relê a assinatura no Asaas e reenvia o e-mail com as opções de pagar a fatura ou trocar o cartão."
+                    />
+                    <button
                         name="action_resend_signup_confirmation_email"
                         type="object"
                         string="📧 Reenviar e-mail"
