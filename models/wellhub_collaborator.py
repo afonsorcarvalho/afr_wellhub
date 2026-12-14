@@ -1033,6 +1033,17 @@ class WellhubCollaborator(models.Model):
             )
             collab._compute_wellhub_subscription_status()
             return
+        # Troca de cartão pendente e cobrança de outra assinatura (sem checkoutSession): é a
+        # nova da troca. Nunca adota por "descoberta"; só conclui a troca se estiver paga.
+        if (
+            collab.card_update_pending
+            and subscription_id
+            and subscription_id != (collab.asaas_subscription_id or "")
+        ):
+            if updates:
+                collab.with_context(afr_wellhub_skip_asaas_sync=True).write(updates)
+            collab._webhook_process_card_update_payment(payment)
+            return
         # Quando a subscription_id é descoberta agora (não havia antes), aplica metadata
         # local (description, juros, multa, notifyCustomer) na subscription Asaas via PUT —
         # o Checkout não propaga esses campos na criação automática da subscription, e nem

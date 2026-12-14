@@ -269,3 +269,36 @@ class TestCardUpdateWebhooks(WellhubCase, MailCase):
         self.assertTrue(
             self.env["wellhub.asaas.payment"].search([("asaas_payment_id", "=", "pay_n1")])
         )
+
+    def _sub_is_ours_fake(self):
+        return self.patch_asaas(
+            FakeAsaas(
+                {
+                    ("GET", "/v3/subscriptions/sub_new"): {
+                        "id": "sub_new",
+                        "externalReference": "afr_wh_sub_%s" % self.collab.id,
+                    },
+                }
+            )
+        )
+
+    def test_payment_new_sub_pending_without_checkout_not_adopted(self):
+        self._sub_is_ours_fake()
+        for event in ("PAYMENT_CREATED", "PAYMENT_CREDIT_CARD_CAPTURE_REFUSED"):
+            self.env["wellhub.collaborator"]._webhook_process_payment(
+                self._payment("PENDING", checkout=""), event
+            )
+            self.assertEqual(self.collab.asaas_subscription_id, "sub_old", event)
+        self.complete.assert_not_called()
+        mirror = self.env["wellhub.asaas.payment"].search(
+            [("asaas_payment_id", "=", "pay_n1")]
+        )
+        self.assertEqual(mirror.collaborator_id, self.collab)
+
+    def test_payment_new_sub_confirmed_without_checkout_completes(self):
+        self._sub_is_ours_fake()
+        self.env["wellhub.collaborator"]._webhook_process_payment(
+            self._payment("CONFIRMED", checkout=""), "PAYMENT_CONFIRMED"
+        )
+        self.assertEqual(self._completed_with(), ["sub_new"])
+        self.assertEqual(self.collab.asaas_subscription_id, "sub_old")
