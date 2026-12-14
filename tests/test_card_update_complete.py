@@ -151,6 +151,25 @@ class TestCardUpdateComplete(WellhubCase, MailCase):
         self.assertEqual(len(notes), 1)
         self.assertIn("sub_new", notes.body)
 
+    def test_swap_excludes_deleted_old_payment_but_keeps_paid_history(self):
+        self.make_payment("pay_a", "OVERDUE", self.days_ago(3))
+        self.make_payment("pay_paid", "RECEIVED", self.days_ago(40))
+        self._fake()
+        with self.mock_mail_gateway():
+            self.collab._card_update_complete("sub_new")
+        status = {p.asaas_payment_id: p.status for p in self.collab.payment_ids}
+        self.assertEqual(status["pay_a"], "EXCLUDED")
+        self.assertEqual(status["pay_paid"], "RECEIVED")
+
+    def test_swap_excludes_old_payment_already_gone_in_asaas(self):
+        self.make_payment("pay_a", "OVERDUE", self.days_ago(3))
+        removed = dict(self._pay("pay_a", "OVERDUE", "sub_old"), deleted=True)
+        self._fake(extra={("GET", "/v3/payments/pay_a"): removed})
+        with self.mock_mail_gateway():
+            self.collab._card_update_complete("sub_new")
+        status = {p.asaas_payment_id: p.status for p in self.collab.payment_ids}
+        self.assertEqual(status["pay_a"], "EXCLUDED")
+
     def test_idempotent_second_call(self):
         fake = self._fake()
         with self.mock_mail_gateway():

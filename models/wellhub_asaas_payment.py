@@ -117,13 +117,26 @@ class WellhubAsaasPayment(models.Model):
         return self.create(vals)
 
     @api.model
-    def mark_absent_from_sync_as_excluded(self, collaborator, seen_asaas_payment_ids):
-        """Cobranças locais cujo id Asaas não veio na listagem passam a status EXCLUDED."""
+    def mark_absent_from_sync_as_excluded(
+        self, collaborator, seen_asaas_payment_ids, subscription_id=None
+    ):
+        """Cobranças locais cujo id Asaas não veio na listagem passam a status EXCLUDED.
+
+        Com ``subscription_id`` (listagem filtrada por assinatura) só são candidatas as
+        cobranças dessa assinatura ou sem assinatura: as de assinaturas aposentadas (troca de
+        cartão) não aparecem nessa listagem e mantêm o status, preservando o histórico pago.
+        """
         seen = {str(x) for x in (seen_asaas_payment_ids or []) if x is not None}
+        sub = (subscription_id or "").strip()
         local = self.search([("collaborator_id", "=", collaborator.id)])
         to_update = local.filtered(
             lambda p: str(p.asaas_payment_id or "") not in seen
             and (p.status or "") != STATUS_EXCLUDED
+            and (
+                not sub
+                or not (p.asaas_subscription_id or "").strip()
+                or (p.asaas_subscription_id or "").strip() == sub
+            )
         )
         if to_update:
             to_update.write({"status": STATUS_EXCLUDED})

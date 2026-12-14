@@ -947,7 +947,9 @@ class WellhubCollaborator(models.Model):
                 offset += len(chunk)
                 if not chunk:
                     break
-            Payment.mark_absent_from_sync_as_excluded(rec, seen_ids)
+            Payment.mark_absent_from_sync_as_excluded(
+                rec, seen_ids, subscription_id=rec.asaas_subscription_id or None
+            )
             # Backfill do vínculo de assinatura no colaborador. O Checkout cria a subscription
             # no Asaas, mas sem o webhook CHECKOUT_PAID/PAYMENT_* o campo asaas_subscription_id
             # local fica vazio — e o cálculo de «Assinatura ativa»/adimplência depende dele. As
@@ -2258,6 +2260,23 @@ class WellhubCollaborator(models.Model):
             return False
         return True
 
+    def _card_update_exclude_local_payment(self, asaas_payment_id):
+        """Marca EXCLUDED o espelho local de uma cobrança da assinatura antiga removida no Asaas.
+
+        A sincronização da assinatura nova não varre mais cobranças de assinaturas
+        aposentadas, então a troca marca explicitamente a que ela mesma apagou. Nunca
+        rebaixa cobrança paga.
+        """
+        pay = self.env["wellhub.asaas.payment"].search(
+            [
+                ("collaborator_id", "=", self.id),
+                ("asaas_payment_id", "=", asaas_payment_id),
+            ],
+            limit=1,
+        )
+        if pay and (pay.status or "").upper() not in _ASAAS_PAYMENT_STATUSES_PAID:
+            pay.write({"status": "EXCLUDED"})
+
     def _card_update_complete(self, new_subscription_id, checkout_id=None):
         """Conclui a troca de cartão depois que o checkout de troca foi pago (spec §5).
 
@@ -2353,6 +2372,7 @@ class WellhubCollaborator(models.Model):
                 )
                 # Cobrança removida volta 200 com ``deleted`` e o status antigo: checar antes.
                 if remote is None or remote.get("deleted"):
+                    self._card_update_exclude_local_payment(old_payment_id)
                     summary.append(
                         _("Cobrança antiga %s já não existe no Asaas: nada a apagar nem estornar.")
                         % old_payment_id
@@ -2381,6 +2401,7 @@ class WellhubCollaborator(models.Model):
                     # PENDING apaga independente do vencimento: a troca começou nesta
                     # cobrança e ela ainda não foi cobrada.
                     api_asaas.payment_delete(old_payment_id)
+                    self._card_update_exclude_local_payment(old_payment_id)
                     summary.append(
                         _("Cobrança em aberto %s da assinatura antiga removida.")
                         % old_payment_id
