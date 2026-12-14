@@ -408,7 +408,72 @@ class AfrWellhubPortal(http.Controller):
         # novo fetch ao backend, que já estava devolvendo 303 para o Asaas).
         response = request.render(
             "afr_wellhub.portal_wellhub_preparando_checkout",
-            {"elapsed_seconds": payload, "token": token},
+            {
+                "elapsed_seconds": payload,
+                "reload_url": "/afr_wellhub/inscricao/ativar?token=%s" % token,
+            },
+        )
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+        return response
+
+    @http.route(
+        "/afr_wellhub/cartao",
+        type="http",
+        auth="public",
+        website=True,
+        methods=["GET"],
+    )
+    def wellhub_cartao(self, token=None, **kwargs):
+        """Troca de cartão (link do e-mail de regularização)."""
+
+        def result(ok, message):
+            return request.render(
+                "afr_wellhub.portal_wellhub_ativar_result",
+                {
+                    "ok": ok,
+                    "message": message,
+                    "show_asaas_email_preview": False,
+                    "card_update": True,
+                },
+            )
+
+        if not token or not isinstance(token, str) or not token.strip():
+            return result(False, _("Link inválido. Peça um novo à empresa."))
+        token = token.strip()
+        collab = (
+            request.env["wellhub.collaborator"]
+            .sudo()
+            .search([("card_update_token", "=", token)], limit=1)
+        )
+        if not collab:
+            return result(False, _("Link inválido. Peça um novo à empresa."))
+        try:
+            status, payload = collab.action_portal_card_update()
+        except UserError as e:
+            return result(False, str(e))
+        except Exception:
+            _logger.exception("Wellhub troca de cartão: falha para colaborador id=%s", collab.id)
+            return result(
+                False,
+                _(
+                    "Não foi possível verificar sua mensalidade agora. "
+                    "Tente de novo em alguns minutos."
+                ),
+            )
+        if status == "ready":
+            return request.redirect(payload, code=303, local=False)
+        if status == "blocked":
+            return result(payload == collab._card_update_msg_already_paid(), payload)
+        if status == "failed":
+            return result(False, payload)
+        response = request.render(
+            "afr_wellhub.portal_wellhub_preparando_checkout",
+            {
+                "elapsed_seconds": payload,
+                "reload_url": "/afr_wellhub/cartao?token=%s" % token,
+            },
         )
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
         response.headers["Pragma"] = "no-cache"

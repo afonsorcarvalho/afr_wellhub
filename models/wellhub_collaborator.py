@@ -155,6 +155,31 @@ class WellhubCollaborator(models.Model):
         copy=False,
         groups="afr_wellhub.group_afr_wellhub_manager",
     )
+    card_update_pending = fields.Boolean(
+        string="Troca de cartão em andamento",
+        readonly=True,
+        copy=False,
+        help="Ligado quando o colaborador clica em 'Trocar meu cartão' e permanece até a troca "
+        "ser concluída ou descartada.",
+    )
+    card_update_checkout_id = fields.Char(
+        string="Checkout de troca (id)", readonly=True, copy=False, index=True
+    )
+    card_update_checkout_url = fields.Char(
+        string="URL do checkout de troca", readonly=True, copy=False
+    )
+    card_update_checkout_expires_at = fields.Datetime(
+        string="Checkout de troca expira em", readonly=True, copy=False
+    )
+    card_update_old_subscription_id = fields.Char(
+        string="Assinatura anterior (troca de cartão)", readonly=True, copy=False
+    )
+    card_update_old_payment_id = fields.Char(
+        string="Cobrança em aberto na troca de cartão", readonly=True, copy=False
+    )
+    card_update_started_at = fields.Datetime(
+        string="Troca de cartão iniciada em", readonly=True, copy=False
+    )
     asaas_retired_subscription_ids = fields.Char(
         string="Assinaturas aposentadas",
         readonly=True,
@@ -689,6 +714,54 @@ class WellhubCollaborator(models.Model):
                 "asaas_checkout_url": checkout_url,
                 "asaas_checkout_status": "CREATED",
                 "asaas_checkout_expires_at": fields.Datetime.to_string(expires_at),
+            }
+        )
+        return checkout_url
+
+    def _ensure_card_update_checkout(self):
+        """Cria o checkout de troca de cartão e devolve a URL.
+
+        O valor vem da assinatura atual no Asaas (não é recalculado pelas configurações) e o
+        vencimento da nova assinatura é hoje. Não toca ``asaas_checkout_*`` nem ``signup_*``.
+        """
+        self.ensure_one()
+        now = fields.Datetime.from_string(fields.Datetime.now())
+        cached_url = (self.card_update_checkout_url or "").strip()
+        if (
+            self.card_update_checkout_id
+            and cached_url.startswith(("http://", "https://"))
+            and self.card_update_checkout_expires_at
+            and self.card_update_checkout_expires_at > now
+        ):
+            return cached_url
+
+        api = self.env["afr.wellhub.asaas.api"]
+        sub = api.subscription_get(self.asaas_subscription_id) or {}
+        value = float(sub.get("value") or 0)
+        skip = self.with_context(afr_wellhub_skip_asaas_sync=True)
+        skip.write({"next_due_date": fields.Date.context_today(self)})
+        response = api.checkout_create(
+            self,
+            customer_id=self.asaas_customer_id or None,
+            value=value,
+            external_reference=api._checkout_card_update_external_reference(self),
+        )
+        checkout_id = (response.get("id") or "").strip()
+        checkout_url = api.checkout_extract_url(response)
+        if not checkout_id or not checkout_url:
+            _logger.warning(
+                "Asaas checkout de troca: resposta sem id ou url. response=%s",
+                json.dumps(response)[:500] if isinstance(response, dict) else str(response)[:500],
+            )
+            raise UserError(
+                _("Resposta inesperada do Asaas ao criar checkout (id ou URL ausente).")
+            )
+        expires_at = now + timedelta(minutes=api._checkout_minutes_to_expire())
+        skip.write(
+            {
+                "card_update_checkout_id": checkout_id,
+                "card_update_checkout_url": checkout_url,
+                "card_update_checkout_expires_at": fields.Datetime.to_string(expires_at),
             }
         )
         return checkout_url
@@ -1564,7 +1637,7 @@ class WellhubCollaborator(models.Model):
             },
         }
 
-    def _spawn_async_checkout(self):
+    def _spawn_async_checkout(self, card_update=False):
         """Cria checkout Asaas em thread background; usado para liberar o handler HTTP de imediato.
 
         A criação do checkout chama 1-2 endpoints Asaas (customer_ensure + POST /v3/checkouts)
@@ -1576,6 +1649,9 @@ class WellhubCollaborator(models.Model):
         A thread espera ~1.5s antes de ler para reduzir colisão "could not serialize access due
         to concurrent update" com o COMMIT do handler HTTP, e ainda assim tenta novamente
         em caso de erro de serialização (Postgres SQLSTATE 40001).
+
+        Com ``card_update=True`` a thread cria o checkout de troca de cartão
+        (``_ensure_card_update_checkout``) em vez do checkout de inscrição.
         """
         self.ensure_one()
         db = self.env.cr.dbname
@@ -1590,7 +1666,11 @@ class WellhubCollaborator(models.Model):
                 with registry.cursor() as cr:
                     env = api.Environment(cr, SUPERUSER_ID, {})
                     try:
-                        env["wellhub.collaborator"].browse(cid)._ensure_active_checkout()
+                        collab = env["wellhub.collaborator"].browse(cid)
+                        if card_update:
+                            collab._ensure_card_update_checkout()
+                        else:
+                            collab._ensure_active_checkout()
                         cr.commit()
                         return
                     except Exception as e:
@@ -1726,6 +1806,113 @@ class WellhubCollaborator(models.Model):
                 ),
             )
         return ("pending", int(elapsed))
+
+    def _card_update_contact(self):
+        """Contato da empresa para mensagens de bloqueio; vazio se não houver."""
+        company = self.company_id.sudo()
+        return " ".join(p for p in (company.email, company.phone) if p)
+
+    def _card_update_msg_already_paid(self):
+        return _("Sua mensalidade já está em dia. Não precisa fazer nada.")
+
+    def _card_update_blocked_message(self, state):
+        contact = self._card_update_contact()
+        if state == "none":
+            return self._card_update_msg_already_paid()
+        if state == "multiple":
+            if contact:
+                return _(
+                    "Há mais de uma mensalidade em aberto. Para trocar o cartão, "
+                    "fale com a empresa: %s."
+                ) % contact
+            return _(
+                "Há mais de uma mensalidade em aberto. Para trocar o cartão, fale com a empresa."
+            )
+        if contact:
+            return _("Sua assinatura não está ativa. Fale com a empresa: %s.") % contact
+        return _("Sua assinatura não está ativa. Fale com a empresa.")
+
+    def _portal_commit_and_spawn_card_update(self):
+        """Commit + thread do checkout de troca (isolado para os testes darem patch).
+
+        O commit antes do spawn pelo mesmo motivo de ``action_portal_activate_subscription``:
+        a thread usa outro cursor e precisa enxergar os campos gravados.
+        """
+        self.ensure_one()
+        self.env.cr.commit()
+        self._spawn_async_checkout(card_update=True)
+
+    def action_portal_card_update(self):
+        """Página de troca de cartão (link do e-mail de regularização).
+
+        Retorna ``(status, payload)``: ``("ready", url)``, ``("pending", elapsed)``,
+        ``("failed", msg)`` ou ``("blocked", msg)``. Expiração do token levanta ``UserError``.
+
+        Os passos 1-3 são só locais: o spinner recarrega a rota a cada 2 s e cada chamada ao
+        Asaas pode levar 45-60 s. A única chamada ao Asaas é a avaliação do clique novo.
+        """
+        self.ensure_one()
+        now = fields.Datetime.from_string(fields.Datetime.now())
+        expiry = self.card_update_token_expiry
+        if not self.card_update_token or not expiry or now > fields.Datetime.from_string(
+            fields.Datetime.to_string(expiry)
+        ):
+            raise UserError(_("Este link expirou. Peça um novo à empresa."))
+
+        if self.card_update_pending:
+            cached_url = (self.card_update_checkout_url or "").strip()
+            if cached_url.startswith(("http://", "https://")):
+                if (
+                    self.card_update_checkout_expires_at
+                    and self.card_update_checkout_expires_at > now
+                ):
+                    return ("ready", cached_url)
+                # Checkout pronto mas vencido: trata como clique novo (reavalia abaixo).
+            else:
+                started = self.card_update_started_at
+                elapsed = (
+                    now - fields.Datetime.from_string(fields.Datetime.to_string(started))
+                ).total_seconds() if started else 0
+                if elapsed >= self._CHECKOUT_ASYNC_TIMEOUT_SECONDS:
+                    self._spawn_async_checkout(card_update=True)
+                    return (
+                        "failed",
+                        _(
+                            "A criação do link de pagamento demorou mais que o esperado. "
+                            "Atualize a página em alguns instantes."
+                        ),
+                    )
+                return ("pending", int(elapsed))
+
+        try:
+            result = self._dunning_evaluate()
+        except UserError as e:
+            _logger.warning(
+                "Wellhub troca de cartão: falha ao avaliar colaborador id=%s: %s", self.id, e
+            )
+            return (
+                "failed",
+                _(
+                    "Não foi possível verificar sua mensalidade agora. "
+                    "Tente de novo em alguns minutos."
+                ),
+            )
+        if result["state"] != "single":
+            return ("blocked", self._card_update_blocked_message(result["state"]))
+
+        self.with_context(afr_wellhub_skip_asaas_sync=True).write(
+            {
+                "card_update_pending": True,
+                "card_update_old_subscription_id": self.asaas_subscription_id,
+                "card_update_old_payment_id": result["payments"].asaas_payment_id,
+                "card_update_started_at": fields.Datetime.now(),
+                "card_update_checkout_id": False,
+                "card_update_checkout_url": False,
+                "card_update_checkout_expires_at": False,
+            }
+        )
+        self._portal_commit_and_spawn_card_update()
+        return ("pending", 0)
 
     @api.model
     def _portal_signup_token_expiry_string(self):

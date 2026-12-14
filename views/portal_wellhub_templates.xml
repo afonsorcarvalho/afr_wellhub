@@ -397,11 +397,17 @@
                     <div class="wh-hero__inner">
                         <span class="wh-hero__badge">
                             <svg aria-hidden="true" focusable="false" width="14" height="14"><use href="#wh-i-sparkle"/></svg>
-                            Ativação
+                            <t t-if="card_update">Troca de cartão</t><t t-else="">Ativação</t>
                         </span>
-                        <h1 class="wh-hero__title">Ativação da inscrição</h1>
-                        <p class="wh-hero__subtitle" t-if="ok">Sua inscrição foi confirmada. Finalize o pagamento para concluir.</p>
-                        <p class="wh-hero__subtitle" t-if="not ok">Não conseguimos confirmar sua ativação. Veja os detalhes abaixo.</p>
+                        <h1 class="wh-hero__title"><t t-if="card_update">Troca de cartão</t><t t-else="">Ativação da inscrição</t></h1>
+                        <t t-if="card_update">
+                            <p class="wh-hero__subtitle" t-if="ok">Tudo certo com a sua mensalidade.</p>
+                            <p class="wh-hero__subtitle" t-if="not ok">Não conseguimos continuar com a troca. Veja os detalhes abaixo.</p>
+                        </t>
+                        <t t-else="">
+                            <p class="wh-hero__subtitle" t-if="ok">Sua inscrição foi confirmada. Finalize o pagamento para concluir.</p>
+                            <p class="wh-hero__subtitle" t-if="not ok">Não conseguimos confirmar sua ativação. Veja os detalhes abaixo.</p>
+                        </t>
                     </div>
                 </section>
 
@@ -421,7 +427,7 @@
                             <div class="wh-alert__body" t-out="message"/>
                         </div>
 
-                        <div class="wh-steps-card" t-if="ok" aria-label="Próximos passos após a ativação">
+                        <div class="wh-steps-card" t-if="ok and not card_update" aria-label="Próximos passos após a ativação">
                             <h2 class="wh-steps-card__title">Próximos passos — leia com atenção</h2>
                             <ol class="wh-steps">
                                 <li class="wh-steps__item">
@@ -648,7 +654,7 @@
                             </div>
                             <h2 class="wh-success-card__title">Gerando seu link…</h2>
                             <p class="wh-success-card__body">
-                                Estamos confirmando seu cadastro com o processador de pagamento.
+                                Estamos preparando seu pagamento com o processador de pagamento.
                                 Esta página atualiza sozinha quando estiver pronta — não feche o navegador.
                             </p>
                             <p style="margin-top: 16px; font-size: 0.85rem; color: var(--wh-ink-500);">
@@ -657,7 +663,7 @@
                         </div>
                     </div>
                 </section>
-                <script t-attf-data-reload-base="/afr_wellhub/inscricao/ativar?token=#{token or ''}">
+                <script t-att-data-reload-base="reload_url">
                     (function () {
                         var script = document.currentScript;
                         var base = script &amp;&amp; script.getAttribute('data-reload-base');
@@ -672,7 +678,7 @@
                     })();
                 </script>
                 <noscript>
-                    <meta http-equiv="refresh" t-att-content="'3; url=/afr_wellhub/inscricao/ativar?token=' + (token or '')"/>
+                    <meta http-equiv="refresh" t-att-content="'3; url=' + (reload_url or '')"/>
                 </noscript>
             </div>
         </t>
