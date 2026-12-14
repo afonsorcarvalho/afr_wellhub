@@ -15,11 +15,12 @@ from odoo.exceptions import UserError, ValidationError
 _logger = logging.getLogger(__name__)
 
 # Status de cobrança Asaas considerados pagos (documentação; eventos PAYMENT_CONFIRMED / RECEIVED).
-_ASAAS_PAYMENT_STATUSES_PAID = frozenset({"RECEIVED", "CONFIRMED"})
+_ASAAS_PAYMENT_STATUSES_PAID = frozenset({"RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"})
 
 
 class WellhubCollaborator(models.Model):
     _name = "wellhub.collaborator"
+    _inherit = ["mail.thread"]
     _description = "Colaborador Wellhub"
 
     name = fields.Char(string="Nome", required=True)
@@ -130,6 +131,20 @@ class WellhubCollaborator(models.Model):
 
     asaas_customer_id = fields.Char(string="Cliente Asaas", readonly=True)
     asaas_subscription_id = fields.Char(string="Assinatura Asaas", readonly=True)
+    asaas_subscription_remote_status = fields.Char(
+        string="Status remoto da assinatura",
+        readonly=True,
+        copy=False,
+        help="Último status visto no Asaas para a assinatura atual: ACTIVE, INACTIVE, EXPIRED, "
+        "DELETED ou NOT_FOUND. Vazio = ainda não consultado (não afeta a adimplência).",
+    )
+    asaas_retired_subscription_ids = fields.Char(
+        string="Assinaturas aposentadas",
+        readonly=True,
+        copy=False,
+        help="Ids (sub_...) de assinaturas antigas deste colaborador substituídas por outra, "
+        "separados por espaço. O webhook não as readota como assinatura atual.",
+    )
 
     asaas_checkout_id = fields.Char(string="Checkout Asaas (id)", readonly=True)
     asaas_checkout_url = fields.Char(string="URL do checkout Asaas", readonly=True)
@@ -275,6 +290,7 @@ class WellhubCollaborator(models.Model):
     @api.depends(
         "wellhub_subscription_enrolled",
         "asaas_subscription_id",
+        "asaas_subscription_remote_status",
         "payment_ids.status",
         "payment_ids.due_date",
         "payment_ids.asaas_subscription_id",
@@ -285,8 +301,16 @@ class WellhubCollaborator(models.Model):
             delinquent = False
             has_paid = False
             sub_id = (rec.asaas_subscription_id or "").strip()
-            if rec.wellhub_subscription_enrolled and sub_id:
-                for pay in rec.payment_ids:
+            remote = (rec.asaas_subscription_remote_status or "").strip().upper()
+            remote_inactive = bool(remote) and remote != "ACTIVE"
+            if rec.wellhub_subscription_enrolled and sub_id and not remote_inactive:
+                # Só contam cobranças da assinatura atual (ou avulsas, sem assinatura):
+                # atraso de assinatura antiga, já substituída, não torna o colaborador inadimplente.
+                current = rec.payment_ids.filtered(
+                    lambda p: not (p.asaas_subscription_id or "").strip()
+                    or (p.asaas_subscription_id or "").strip() == sub_id
+                )
+                for pay in current:
                     st = (pay.status or "").upper()
                     if st == "OVERDUE":
                         delinquent = True
@@ -295,7 +319,7 @@ class WellhubCollaborator(models.Model):
                         delinquent = True
                         break
                 if not delinquent:
-                    for pay in rec.payment_ids:
+                    for pay in current:
                         if (pay.asaas_subscription_id or "").strip() != sub_id:
                             continue
                         if (pay.status or "").upper() in _ASAAS_PAYMENT_STATUSES_PAID:
@@ -304,12 +328,32 @@ class WellhubCollaborator(models.Model):
             active = (
                 rec.wellhub_subscription_enrolled
                 and bool(sub_id)
+                and not remote_inactive
                 and has_paid
                 and not delinquent
             )
             rec.is_delinquent = delinquent
             rec.wellhub_subscription_active = active
             rec.is_adimplente_active = active
+
+    def _retired_subscription_ids(self):
+        """Ids de assinaturas Asaas aposentadas deste colaborador (conjunto de ``sub_...``)."""
+        self.ensure_one()
+        return set((self.asaas_retired_subscription_ids or "").split())
+
+    def _retire_subscription(self, sub_id):
+        """Marca ``sub_id`` como aposentada (idempotente); não chama o Asaas."""
+        self.ensure_one()
+        sub_id = (sub_id or "").strip()
+        if not sub_id:
+            return
+        retired = self._retired_subscription_ids()
+        if sub_id in retired:
+            return
+        retired.add(sub_id)
+        self.with_context(afr_wellhub_skip_asaas_sync=True).write(
+            {"asaas_retired_subscription_ids": " ".join(sorted(retired))}
+        )
 
     @api.depends("payment_ids")
     def _compute_payment_count(self):
@@ -740,8 +784,13 @@ class WellhubCollaborator(models.Model):
             collab = Collab.search(
                 [("asaas_customer_id", "=", customer_id)], limit=1
             )
-            if collab and subscription_id and not self._asaas_subscription_is_ours(
-                subscription_id
+            # Assinatura aposentada do colaborador encontrado é nossa por definição: dispensa
+            # o GET no Asaas.
+            if (
+                collab
+                and subscription_id
+                and subscription_id not in collab._retired_subscription_ids()
+                and not self._asaas_subscription_is_ours(subscription_id)
             ):
                 collab = Collab.browse()
         if not collab:
@@ -756,6 +805,15 @@ class WellhubCollaborator(models.Model):
         updates = {}
         if customer_id and customer_id != (collab.asaas_customer_id or ""):
             updates["asaas_customer_id"] = customer_id
+        if subscription_id and subscription_id in collab._retired_subscription_ids():
+            # Cobrança de assinatura aposentada: só espelha; não readota a assinatura.
+            if updates:
+                collab.with_context(afr_wellhub_skip_asaas_sync=True).write(updates)
+            self.env["wellhub.asaas.payment"].sudo().upsert_from_asaas_payment_dict(
+                payment, collab
+            )
+            collab._compute_wellhub_subscription_status()
+            return
         # Quando a subscription_id é descoberta agora (não havia antes), aplica metadata
         # local (description, juros, multa, notifyCustomer) na subscription Asaas via PUT —
         # o Checkout não propaga esses campos na criação automática da subscription, e nem
