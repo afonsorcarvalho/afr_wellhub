@@ -27,9 +27,25 @@ class WellhubAsaasReconcileWizard(models.TransientModel):
     @api.model
     def _render_report(self, rows):
         divergent = [r for r in rows if r["divergent"]]
-        if not divergent:
+        errors = [r for r in rows if r.get("error")]
+        error_note = Markup("")
+        if errors:
+            error_note = Markup('<p class="text-danger">%s</p>') % (
+                _("%s colaborador(es) não puderam ser consultados.") % len(errors)
+            )
+        if not divergent and not errors:
             return Markup("<p>%s</p>") % _("Nenhuma divergência encontrada.")
         lines = []
+        for r in errors:
+            lines.append(
+                Markup("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>")
+                % (
+                    r["name"],
+                    r["local_subscription_id"],
+                    _("Não foi possível consultar"),
+                    r["error"],
+                )
+            )
         for r in divergent:
             diffs = (
                 Markup("<br/>").join(
@@ -45,7 +61,7 @@ class WellhubAsaasReconcileWizard(models.TransientModel):
                 Markup("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>")
                 % (r["name"], r["local_subscription_id"], r["remote_status"], diffs)
             )
-        return Markup(
+        return error_note + Markup(
             '<table class="table table-sm"><thead><tr><th>%s</th><th>%s</th><th>%s</th>'
             "<th>%s</th></tr></thead><tbody>%s</tbody></table>"
         ) % (

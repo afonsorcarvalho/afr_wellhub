@@ -689,30 +689,48 @@ class WellhubCollaborator(models.Model):
             sub_id = (rec.asaas_subscription_id or "").strip()
             if not sub_id:
                 continue
-            remote_status = api.subscription_fetch_status(sub_id)
-            diffs = []
-            for pay in rec.payment_ids.filtered(
-                lambda p: (p.status or "").upper() in ("OVERDUE", "PENDING")
-            ):
-                local = (pay.status or "").upper()
-                data = api._request(
-                    "GET", f"/v3/payments/{pay.asaas_payment_id}", allow_404=True
-                )
-                if data is None:
-                    remote = "ABSENT"
-                elif data.get("deleted"):
-                    # Cobrança removida mantém o status anterior: checar deleted antes de status.
-                    remote = "DELETED"
-                else:
-                    remote = (data.get("status") or "").upper()
-                if remote != local:
-                    diffs.append(
-                        {
-                            "payment_id": pay.asaas_payment_id,
-                            "local_status": local,
-                            "remote_status": remote,
-                        }
+            try:
+                remote_status = api.subscription_fetch_status(sub_id)
+                diffs = []
+                for pay in rec.payment_ids.filtered(
+                    lambda p: (p.status or "").upper() in ("OVERDUE", "PENDING")
+                ):
+                    local = (pay.status or "").upper()
+                    data = api._request(
+                        "GET", f"/v3/payments/{pay.asaas_payment_id}", allow_404=True
                     )
+                    if data is None:
+                        remote = "ABSENT"
+                    elif data.get("deleted"):
+                        # Cobrança removida mantém o status anterior: checar deleted antes de status.
+                        remote = "DELETED"
+                    else:
+                        remote = (data.get("status") or "").upper()
+                    if remote != local:
+                        diffs.append(
+                            {
+                                "payment_id": pay.asaas_payment_id,
+                                "local_status": local,
+                                "remote_status": remote,
+                            }
+                        )
+            except Exception as exc:
+                # Falha transitória (rede, 429, 5xx): linha de erro, nunca aplicável.
+                _logger.warning(
+                    "Reconcile: não foi possível consultar o colaborador %s: %s", rec.id, exc
+                )
+                rows.append(
+                    {
+                        "collaborator_id": rec.id,
+                        "name": rec.name,
+                        "local_subscription_id": sub_id,
+                        "remote_status": None,
+                        "payment_diffs": [],
+                        "divergent": False,
+                        "error": str(exc),
+                    }
+                )
+                continue
             rows.append(
                 {
                     "collaborator_id": rec.id,
@@ -732,7 +750,9 @@ class WellhubCollaborator(models.Model):
         Não chama POST/PUT/DELETE no Asaas (a sincronização só faz GET).
         """
         for row in rows or []:
-            if not row.get("divergent"):
+            # Linha com erro ou sem status remoto real nunca é aplicada: um valor transitório
+            # em asaas_subscription_remote_status zeraria a inadimplência.
+            if row.get("error") or not row.get("divergent") or not row.get("remote_status"):
                 continue
             rec = self.browse(row.get("collaborator_id")).exists()
             if not rec:
