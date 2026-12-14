@@ -171,6 +171,14 @@
                             <field name="wellhub_cc_fee_percent"/>
                         </setting>
                     </block>
+                    <block title="Checkout">
+                        <setting
+                            string="URL pública base dos callbacks"
+                            help="Base de successUrl/cancelUrl/expiredUrl enviada ao Asaas. Vazio = web.base.url. O Asaas recusa localhost."
+                        >
+                            <field name="wellhub_public_base_url" placeholder="https://erp2.jgma.com.br"/>
+                        </setting>
+                    </block>
                     <block title="Webhook">
                         <setting
                             string="Token do webhook (asaas-access-token)"

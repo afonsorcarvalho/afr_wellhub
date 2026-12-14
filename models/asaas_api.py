@@ -92,8 +92,11 @@ class AfrWellhubAsaasApi(models.AbstractModel):
         return json.dumps(body)
 
     @api.model
-    def _request(self, method, path, params=None, json_body=None):
-        """Executa chamada à API. path começa com /v3/..."""
+    def _request(self, method, path, params=None, json_body=None, allow_404=False):
+        """Executa chamada à API. path começa com /v3/...
+
+        Com ``allow_404=True``, HTTP 404 devolve ``None`` em vez de levantar ``UserError``.
+        """
         url = f"{self._base_url().rstrip('/')}{path}"
         try:
             response = requests.request(
@@ -109,6 +112,8 @@ class AfrWellhubAsaasApi(models.AbstractModel):
             raise UserError(
                 _("Falha de comunicação com o Asaas: %s") % str(e)
             ) from e
+        if response.status_code == 404 and allow_404:
+            return None
         if response.status_code >= 400:
             msg = self._parse_errors(response)
             _logger.warning(
@@ -447,9 +452,69 @@ class AfrWellhubAsaasApi(models.AbstractModel):
         return self._request("DELETE", f"/v3/subscriptions/{subscription_id}")
 
     @api.model
+    def subscription_fetch_status(self, subscription_id):
+        """Status remoto normalizado: ``NOT_FOUND`` (404), ``DELETED`` (removida) ou o ``status`` em maiúsculas.
+
+        No Asaas, assinatura removida responde 200 com ``deleted: true`` (e ``status`` INACTIVE).
+        """
+        data = self._request(
+            "GET", f"/v3/subscriptions/{subscription_id}", allow_404=True
+        )
+        if data is None:
+            return "NOT_FOUND"
+        if data.get("deleted"):
+            return "DELETED"
+        return (data.get("status") or "").upper()
+
+    @api.model
+    def subscription_open_payments(self, subscription_id):
+        """Cobranças em aberto da assinatura: ``OVERDUE`` ou ``PENDING`` com vencimento até hoje.
+
+        Ordena por ``dueDate`` crescente e ignora as removidas (``deleted: true``). Sempre filtra
+        por ``subscription``: sem filtro o Asaas lista a conta inteira.
+        """
+        if not subscription_id:
+            return []
+        today = fields.Date.context_today(self)
+        found = []
+        offset = 0
+        while True:
+            data = self.payments_list(subscription_id=subscription_id, offset=offset) or {}
+            items = data.get("data") or []
+            for item in items:
+                if item.get("deleted"):
+                    continue
+                status = (item.get("status") or "").upper()
+                due = fields.Date.to_date(item.get("dueDate"))
+                if status == "OVERDUE" or (
+                    status == "PENDING" and due and due <= today
+                ):
+                    found.append(item)
+            if not data.get("hasMore") or not items:
+                break
+            offset += len(items)
+        found.sort(key=lambda it: it.get("dueDate") or "")
+        return found
+
+    @api.model
+    def payment_delete(self, payment_id):
+        """DELETE /v3/payments/{id}."""
+        return self._request("DELETE", f"/v3/payments/{payment_id}")
+
+    @api.model
+    def payment_refund(self, payment_id):
+        """POST /v3/payments/{id}/refund — estorno total (sem corpo)."""
+        return self._request("POST", f"/v3/payments/{payment_id}/refund")
+
+    @api.model
     def _checkout_external_reference(self, collaborator):
         self.env["wellhub.collaborator"].browse(collaborator.id).ensure_one()
         return f"afr_wh_co_{collaborator.id}"
+
+    @api.model
+    def _checkout_card_update_external_reference(self, collaborator):
+        self.env["wellhub.collaborator"].browse(collaborator.id).ensure_one()
+        return f"afr_wh_cc_{collaborator.id}"
 
     @api.model
     def _checkout_minutes_to_expire(self):
@@ -463,12 +528,15 @@ class AfrWellhubAsaasApi(models.AbstractModel):
 
     @api.model
     def _checkout_callback_urls(self):
+        # O Asaas recusa callbacks que não sejam um domínio público (ex.: localhost).
+        # `afr_wellhub.public_base_url` aponta para o endereço público sem mexer em
+        # web.base.url (que o Odoo reescreve no login do admin).
+        icp = self.env["ir.config_parameter"].sudo()
         base = (
-            self.env["ir.config_parameter"]
-            .sudo()
-            .get_param("web.base.url", "")
+            icp.get_param("afr_wellhub.public_base_url", "")
+            or icp.get_param("web.base.url", "")
             or ""
-        ).rstrip("/")
+        ).strip().rstrip("/")
         if not base:
             raise UserError(
                 _("Configure web.base.url nas configurações antes de criar checkout no Asaas.")
@@ -561,7 +629,9 @@ class AfrWellhubAsaasApi(models.AbstractModel):
         return self.subscription_update(subscription_id, payload)
 
     @api.model
-    def checkout_create(self, collaborator, customer_id=None):
+    def checkout_create(
+        self, collaborator, customer_id=None, value=None, external_reference=None
+    ):
         """POST /v3/checkouts — cria checkout Asaas com assinatura recorrente (CREDIT_CARD).
 
         Se `customer_id` for fornecido (Asaas customer já existente, dedupado via
@@ -569,11 +639,16 @@ class AfrWellhubAsaasApi(models.AbstractModel):
         Checkout crie um customer novo a cada chamada. Caso contrário, cai no fluxo com
         `customerData` (Asaas cria customer baseado nos dados).
 
+        `value` (se informado) substitui `subscription_value_for_asaas` no item e
+        `external_reference` (se informado) substitui `afr_wh_co_{id}` (troca de cartão usa
+        `afr_wh_cc_{id}`).
+
         Documentação: https://docs.asaas.com/reference/criar-novo-checkout
         Guia: https://docs.asaas.com/docs/checkout-com-assinatura-recorrente
         """
         self.env["wellhub.collaborator"].browse(collaborator.id).ensure_one()
-        value = self.subscription_value_for_asaas(collaborator)
+        if value is None:
+            value = self.subscription_value_for_asaas(collaborator)
         if value <= 0:
             raise UserError(
                 _("Defina o valor da assinatura no colaborador ou nas configurações.")
@@ -597,7 +672,8 @@ class AfrWellhubAsaasApi(models.AbstractModel):
                 }
             ],
             "subscription": self._checkout_subscription_payload(collaborator),
-            "externalReference": self._checkout_external_reference(collaborator),
+            "externalReference": external_reference
+            or self._checkout_external_reference(collaborator),
         }
         if customer_id:
             payload["customer"] = customer_id
@@ -635,7 +711,7 @@ class AfrWellhubAsaasApi(models.AbstractModel):
         return ""
 
     @api.model
-    def subscription_find_by_external_reference(self, external_ref):
+    def subscription_find_by_external_reference(self, external_ref, exclude_ids=()):
         """GET /v3/subscriptions?externalReference= — usado quando webhook CHECKOUT_PAID não trazer subscription.id."""
         if not external_ref:
             return None
@@ -646,12 +722,12 @@ class AfrWellhubAsaasApi(models.AbstractModel):
         )
         for item in data.get("data") or []:
             sid = (item.get("id") or "").strip()
-            if sid:
+            if sid and sid not in exclude_ids:
                 return sid
         return None
 
     @api.model
-    def subscription_find_latest_for_customer(self, customer_id):
+    def subscription_find_latest_for_customer(self, customer_id, exclude_ids=()):
         """GET /v3/subscriptions?customer= — fallback quando externalReference da subscription criada via checkout não corresponde à nossa convenção."""
         if not customer_id:
             return None
@@ -662,7 +738,7 @@ class AfrWellhubAsaasApi(models.AbstractModel):
         )
         for item in data.get("data") or []:
             sid = (item.get("id") or "").strip()
-            if sid:
+            if sid and sid not in exclude_ids:
                 return sid
         return None
 

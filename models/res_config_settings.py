@@ -23,6 +23,12 @@ class ResConfigSettings(models.TransientModel):
         config_parameter="afr_wellhub.webhook_token",
         help="Deve coincidir com o authToken configurado no webhook Asaas; validação via header asaas-access-token (documentação Asaas).",
     )
+    wellhub_public_base_url = fields.Char(
+        string="Wellhub: URL pública base",
+        config_parameter="afr_wellhub.public_base_url",
+        help="Base dos callbacks do checkout Asaas (sucesso/cancelado/expirado). Quando vazio, "
+        "usa web.base.url. O Asaas recusa localhost; use um domínio público (ex.: túnel) em testes locais.",
+    )
     wellhub_default_subscription_value = fields.Float(
         string="Valor padrão da assinatura",
         default=0.0,
