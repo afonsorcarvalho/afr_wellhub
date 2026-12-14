@@ -22,7 +22,8 @@
 - Parâmetro do envio automático: `afr_wellhub.dunning_auto_send`, padrão desligado (`"False"`).
 - Destinatário dos avisos internos: parâmetro `afr_wellhub.admin_notification_email`; vazio → `email_to` do template (hoje `afonso@jgma.com.br`).
 - Cobrança "em aberto" = status `OVERDUE`, ou `PENDING` com `dueDate <= hoje`, **da assinatura atual**.
-- Status Asaas considerados pagos: `RECEIVED`, `CONFIRMED`, `RECEIVED_IN_CASH`.
+- Status Asaas considerados pagos: `RECEIVED`, `CONFIRMED`, `RECEIVED_IN_CASH` (a Task 1 adiciona `RECEIVED_IN_CASH` a `_ASAAS_PAYMENT_STATUSES_PAID`; todo o código usa essa constante).
+- E-mails de regularização e avisos internos com `force_send=False`: o `mail.mail` e a marca `dunning_email_sent_at` entram juntos no commit ou no rollback. Nunca enviar antes do commit, senão um rollback reenvia.
 - Bump de versão do manifest: `18.0.1.16.0`.
 
 ## Comandos
@@ -51,6 +52,22 @@ Commits: `git -C /home/afonso/docker/odoo18_teste/addons/afr_wellhub ...`, sem p
 
 ---
 
+### Task 0 (controlador, sem subagente): fatos do Asaas no sandbox
+
+As Tasks 2, 3, 7 e 8 dependem destes fatos. O controlador roda os passos com um script no shell do `odoo-teste` contra o **sandbox**, sem pagamento do user.
+
+- [ ] **Step 1:** configurar o sandbox em `odoo-teste` (o mesmo do Step 4 da Task 9; pode ser feito aqui uma vez só):
+  - gravar `afr_wellhub.asaas_api_key` com pipe de `addons/afr_totalpass/asaas_api_key.key`, sem imprimir;
+  - `afr_wellhub.asaas_environment=sandbox`.
+- [ ] **Step 2:** via API, criar um customer de teste e uma assinatura `CREDIT_CARD` com `nextDueDate` passado. Se a API exigir, usar o cartão `5162 3062 1937 8829` (12/30, 123); se não for possível gerar `OVERDUE` com cartão, usar `BOLETO` com vencimento passado, porque os endpoints de pagamento e assinatura são os mesmos. Anotar:
+  - (a) o status da cobrança gerada;
+  - (b) a resposta de `DELETE /v3/payments/{id}` numa cobrança `OVERDUE`/`PENDING`;
+  - (c) depois de `DELETE /v3/subscriptions/{id}`, o que `GET /v3/payments?subscription=` devolve (cobranças removidas? `deleted: true`?);
+  - (d) a resposta de `GET /v3/subscriptions/{id}` para a assinatura deletada (`deleted: true` ou 404);
+  - (e) a resposta de `GET /v3/payments/{id}` para uma cobrança removida.
+- [ ] **Step 3:** registrar (a)–(e) no anexo "Resultados no sandbox" do spec e commitar (`docs: sandbox facts for card swap`).
+- [ ] **Step 4:** se algum fato contradisser este plano, corrigir o plano antes da Task 1. O caso típico: deletar a assinatura já remove as cobranças em aberto, e aí o passo 2 da Task 7 vira só a verificação do estorno.
+
 ### Task 1: Base de testes, inadimplência só da assinatura atual, assinaturas aposentadas
 
 **Files:**
@@ -59,9 +76,9 @@ Commits: `git -C /home/afonso/docker/odoo18_teste/addons/afr_wellhub ...`, sem p
 
 **Interfaces:**
 - Produces (`tests/common.py`):
-  - `class FakeAsaas`: roteador para patch de `afr.wellhub.asaas.api._request`. `routes: dict[tuple[str, str], object]` com chave `(METHOD, path)`; o valor é um dict ou um callable `(params, json_body) -> dict`; `calls: list[tuple[method, path, params, json_body]]`; rota ausente → `AssertionError`. Para simular 404: o valor `FakeAsaas.NOT_FOUND` faz `_request` levantar `UserError("Erro Asaas (404): ...")` ou, com `allow_404=True`, devolver `None`. Assinatura do fake: `__call__(self, method, path, params=None, json_body=None, allow_404=False)`.
+  - `class FakeAsaas`: roteador para patch de `afr.wellhub.asaas.api._request`. `routes: dict[tuple[str, str], object]` com chave `(METHOD, path)`; o valor é um dict ou um callable `(params, json_body) -> dict`; `calls: list[tuple[method, path, params, json_body]]`; rota ausente → registra em `fake.unrouted` e levanta `UserError` (nunca `AssertionError`). `WellhubCase.patch_asaas` registra no cleanup um `assertEqual(fake.unrouted, [])`: o código tem vários `except Exception` que engoliriam a falha. Para simular 404: o valor `FakeAsaas.NOT_FOUND` faz `_request` levantar `UserError("Erro Asaas (404): ...")` ou, com `allow_404=True`, devolver `None`. Assinatura do fake: `__call__(self, method, path, params=None, json_body=None, allow_404=False)`.
   - `class WellhubCase(TransactionCase)`: `setUpClass` cria `cls.collab` (skip-sync; CPF `52998224725`, e-mail `colab@example.com`, `wellhub_subscription_enrolled=True`, `portal_inscription=True`, `billing_type="CREDIT_CARD"`, `subscription_value=78.9`, `asaas_customer_id="cus_1"`, `asaas_subscription_id="sub_old"`). Helpers: `self.make_payment(pid, status, due, sub="sub_old") -> wellhub.asaas.payment`; `self.patch_asaas(fake) ` (patch.object na classe do model `afr.wellhub.asaas.api`, método `_request`, desfeito no cleanup).
-- Produces (model): campos `asaas_subscription_remote_status` (Char, último status visto no Asaas: `ACTIVE`/`INACTIVE`/`EXPIRED`/`DELETED`/`NOT_FOUND`) e `asaas_retired_subscription_ids` (Char, ids separados por espaço); métodos `_retired_subscription_ids() -> set[str]` e `_retire_subscription(sub_id: str) -> None`.
+- Produces (model): campos `asaas_subscription_remote_status` (Char, último status visto no Asaas: `ACTIVE`/`INACTIVE`/`EXPIRED`/`DELETED`/`NOT_FOUND`) e `asaas_retired_subscription_ids` (Char, ids separados por espaço); métodos `_retired_subscription_ids() -> set[str]` e `_retire_subscription(sub_id: str) -> None`. `_ASAAS_PAYMENT_STATUSES_PAID` passa a incluir `RECEIVED_IN_CASH`.
 - `_inherit = ["mail.thread"]` em `wellhub.collaborator` (decisão do plano: o spec pede "registrar no chatter"); chatter no form (`<chatter/>` no Odoo 18).
 
 - [ ] **Step 1: Escrever testes que falham** em `tests/test_delinquency.py` (`class TestDelinquency(WellhubCase)`):
@@ -73,7 +90,7 @@ Commits: `git -C /home/afonso/docker/odoo18_teste/addons/afr_wellhub ...`, sem p
 - [ ] **Step 2: Rodar** `--test-tags /afr_wellhub:TestDelinquency` → FAIL (campos/métodos inexistentes).
 - [ ] **Step 3: Implementar**:
   - No compute, só contam para inadimplência as cobranças com `asaas_subscription_id` vazio ou igual ao atual. Se `asaas_subscription_remote_status` estiver preenchido e for diferente de `ACTIVE`, então `delinquent=False` e `active=False`. Adicionar o campo ao `@api.depends`.
-  - Em `_webhook_process_payment`: se `subscription_id in collab._retired_subscription_ids()`, faz só o upsert e o recompute, sem alterar `asaas_subscription_id` e sem chamar `subscription_apply_local_metadata`.
+  - Em `_webhook_process_payment`: no ramo de fallback por customer, uma assinatura que está em `_retired_subscription_ids()` do colaborador encontrado é nossa por definição. Nesse caso, pular a chamada `_asaas_subscription_is_ours` (sem GET no Asaas). Depois, se `subscription_id` está entre as aposentadas, fazer só o upsert e o recompute, sem alterar `asaas_subscription_id` e sem chamar `subscription_apply_local_metadata`.
 - [ ] **Step 4: Rodar** a mesma classe → PASS. Rodar a suíte toda (`/afr_wellhub`) → PASS.
 - [ ] **Step 5: Commit** `feat(asaas): scope delinquency to current subscription and retire old ones`
 
@@ -169,6 +186,7 @@ Commits: `git -C /home/afonso/docker/odoo18_teste/addons/afr_wellhub ...`, sem p
     - `single` → token novo (7 dias) e template `mail_template_wellhub_dunning`;
     - `multiple` → o mesmo template, sem token, e mais `mail_template_wellhub_dunning_admin`;
     - marca `dunning_email_sent_at=now` nas `payments`.
+  - Todos os envios desta feature usam `send_mail(..., force_send=False)`.
   - `_send_admin_template(xmlid: str, ctx: dict | None = None) -> None`: envia com `email_values={"email_to": <param>}` quando `afr_wellhub.admin_notification_email` estiver preenchido. Falha → `_logger.exception`, sem levantar erro. `_send_checkout_paid_admin_notification` passa a usá-lo.
   - Botão `action_send_dunning_email()` (manager, visível quando `is_delinquent`): `_dunning_send(force=True)`.
     - `inactive` → `UserError("A assinatura não está ativa no Asaas. Rode «Conferir com Asaas».")`;
@@ -206,14 +224,14 @@ Commits: `git -C /home/afonso/docker/odoo18_teste/addons/afr_wellhub ...`, sem p
 - Produces:
   - `_webhook_process_payment(payment, event=None)`: o controller passa o `event`.
   - `_dunning_auto_enabled() -> bool` (model-level): ICP `afr_wellhub.dunning_auto_send` em `("1","true","True")`.
-  - No webhook: depois do upsert, se `event in {"PAYMENT_CREDIT_CARD_CAPTURE_REFUSED","PAYMENT_OVERDUE"}`, a cobrança é da assinatura atual e `_dunning_auto_enabled()` → `collab._dunning_send()` em try/except com `_logger.exception`. O webhook sempre responde 200.
-  - `cron_update_asaas_payment_statuses`: depois de sincronizar cada colaborador, se estiver habilitado e `rec.is_delinquent` → `rec._dunning_send()` em try.
+  - No webhook: depois do upsert, se `event in {"PAYMENT_CREDIT_CARD_CAPTURE_REFUSED","PAYMENT_OVERDUE"}`, a cobrança é da assinatura atual e `_dunning_auto_enabled()` → `self.env.ref("afr_wellhub.ir_cron_sync_asaas_payments")._trigger()`. Não envia dentro do request do webhook: o envio sai do cron, sem chamada ao Asaas nem e-mail no request. O webhook sempre responde 200.
+  - `cron_update_asaas_payment_statuses`: depois de sincronizar cada colaborador, se estiver habilitado e `rec.is_delinquent` → `rec._dunning_send()` em try. Em seguida, `self.env.cr.commit()` por colaborador, isolado num método `_cron_commit()` para os testes darem patch. Assim uma falha adiante não desfaz os envios já marcados.
   - Settings: `wellhub_dunning_auto_send` (Boolean, `afr_wellhub.dunning_auto_send`), label `Wellhub: enviar e-mail de regularização automaticamente`.
 - [ ] **Step 1: Testes que falham** (mockar `_dunning_send` com `patch.object` na classe do model para contar chamadas):
-  - `test_webhook_overdue_triggers_when_enabled`: ICP true, evento `PAYMENT_OVERDUE` da `sub_old` → 1 chamada.
-  - `test_webhook_disabled_no_trigger`: ICP ausente → 0 chamadas.
-  - `test_webhook_other_event_no_trigger`: `PAYMENT_CONFIRMED` → 0.
-  - `test_webhook_retired_subscription_no_trigger`: evento OVERDUE de assinatura aposentada → 0.
+  - `test_webhook_overdue_triggers_when_enabled`: ICP true, evento `PAYMENT_OVERDUE` da `sub_old` → `_trigger` do cron chamado 1 vez (patch em `type(self.env['ir.cron'])._trigger`), `_dunning_send` não chamado no request.
+  - `test_webhook_disabled_no_trigger`: ICP ausente → `_trigger` não chamado.
+  - `test_webhook_other_event_no_trigger`: `PAYMENT_CONFIRMED` → não chamado.
+  - `test_webhook_retired_subscription_no_trigger`: evento OVERDUE de assinatura aposentada → não chamado.
   - `test_cron_triggers_for_delinquent_only`: 2 colaboradores, só um inadimplente (`_sync_payments_from_asaas_impl` mockado sem efeito) → 1 chamada.
 - [ ] **Step 2: Rodar** → FAIL.
 - [ ] **Step 3: Implementar.**
@@ -231,15 +249,15 @@ Commits: `git -C /home/afonso/docker/odoo18_teste/addons/afr_wellhub ...`, sem p
 - Produces:
   - Campos no colaborador: `card_update_pending` (Boolean), `card_update_checkout_id` (Char, index), `card_update_checkout_url` (Char), `card_update_checkout_expires_at` (Datetime), `card_update_old_subscription_id` (Char), `card_update_old_payment_id` (Char), `card_update_started_at` (Datetime).
   - `action_portal_card_update() -> tuple[str, object]`:
-    - Token expirado → `UserError("Este link expirou. Peça um novo à empresa.")`.
-    - Se `card_update_pending`, o checkout está pronto (url http(s), `expires_at > now`) e a avaliação ainda é `single` → `("ready", url)`.
-    - Avalia. Se não for `single`, devolve `("blocked", msg)`:
+    - A ordem importa: o spinner recarrega a rota a cada 2 s, e no erp2 cada chamada ao Asaas pode levar de 45 a 60 s. Os passos 1–3 são **só locais**, sem chamada ao Asaas.
+    1. Token expirado → `UserError("Este link expirou. Peça um novo à empresa.")`.
+    2. `card_update_pending` e checkout pronto (url http(s), `expires_at > now`) → `("ready", url)`.
+    3. `card_update_pending`, sem url e `started_at` com menos de `_CHECKOUT_ASYNC_TIMEOUT_SECONDS` (90) → `("pending", elapsed)`. Passou de 90 s sem url → `("failed", "A criação do link de pagamento demorou mais que o esperado. Atualize a página em alguns instantes.")`, relançando a thread.
+    4. Sem troca em andamento (clique novo), avalia (`_dunning_evaluate`, a única chamada ao Asaas). Se não for `single`, devolve `("blocked", msg)`:
       - `none` → `"Sua mensalidade já está em dia. Não precisa fazer nada."`;
       - `multiple` → `"Há mais de uma mensalidade em aberto. Para trocar o cartão, fale com a empresa: {email} {telefone}."`;
       - `inactive` → `"Sua assinatura não está ativa. Fale com a empresa: {email} {telefone}."`.
-    - Se `card_update_pending` e `started_at` tem menos de `_CHECKOUT_ASYNC_TIMEOUT_SECONDS` (90) → `("pending", elapsed)`.
-    - Se `started_at` passou de 90 s e não há url → `("failed", "A criação do link de pagamento demorou mais que o esperado. Atualize a página em alguns instantes.")`, relançando a thread.
-    - Senão:
+    5. Se for `single`:
       - grava `card_update_pending=True`, `old_subscription_id=asaas_subscription_id`, `old_payment_id=<asaas_payment_id da cobrança única>`, `started_at=now`, e zera checkout id/url;
       - chama `_portal_commit_and_spawn_card_update()`;
       - devolve `("pending", 0)`.
@@ -258,7 +276,8 @@ Commits: `git -C /home/afonso/docker/odoo18_teste/addons/afr_wellhub ...`, sem p
   - `test_expired_token_raises`: expiração no passado → `UserError`.
   - `test_already_paid_blocked` (Review Focus 3): remoto sem cobranças em aberto → `("blocked", msg)` com "em dia", spawn não chamado.
   - `test_multiple_blocked`: 2 em aberto → `blocked`, msg com "mais de uma".
-  - `test_second_click_reuses_ready_checkout` (Review Focus 4): estado pendente com url e expiração futura → `("ready", url)`, sem novo spawn.
+  - `test_second_click_reuses_ready_checkout` (Review Focus 4): estado pendente com url e expiração futura → `("ready", url)`, sem novo spawn, `fake.calls == []`.
+  - `test_pending_reload_makes_no_asaas_call`: pendente sem url e `started_at` há 10 s → `("pending", ~10)`, `fake.calls == []`.
   - `test_ensure_checkout_uses_remote_value_and_cc_ref`: `GET /v3/subscriptions/sub_old` → `{"value": 82.5, "status":"ACTIVE"}`, e `POST /v3/checkouts` → `{"id":"chk_cc","link":"https://sandbox.asaas.com/c/x"}`. No `json_body`: `items[0]["value"]==82.5`, `externalReference==f"afr_wh_cc_{id}"`, `subscription.nextDueDate==hoje`. Grava `card_update_checkout_id=="chk_cc"` e `asaas_checkout_id` fica inalterado.
   - `HttpCase` `test_route_invalid_token`: `GET /afr_wellhub/cartao?token=nope` → 200 com "Link inválido".
 - [ ] **Step 2: Rodar** → FAIL.
@@ -345,20 +364,10 @@ Esta task tem passos que precisam do user. O controlador desta execução faz es
 - [ ] **Step 1:** bump da versão; suíte completa em `afr_wellhub_test` → `0 failed, 0 error(s)`.
 - [ ] **Step 2:** upgrade em `odoo-teste` (`-u afr_wellhub --stop-after-init --no-http`) + `docker compose restart web`. `curl` em `http://localhost:8099/afr_wellhub/inscricao` e em `http://localhost:8099/afr_wellhub/cartao?token=x` → 200.
 - [ ] **Step 3: Commit** `chore: bump afr_wellhub to 18.0.1.16.0`.
-- [ ] **Step 4 (controlador): preparar o sandbox em `odoo-teste`.**
-  - Gravar `afr_wellhub.asaas_api_key` a partir de `addons/afr_totalpass/asaas_api_key.key` (pipe para o container; nunca imprimir).
-  - `afr_wellhub.asaas_environment=sandbox`.
-  - `afr_wellhub.public_base_url=https://erp2.jgma.com.br`.
+- [ ] **Step 4 (controlador): completar o sandbox em `odoo-teste`.** A chave e o ambiente já vêm da Task 0. Faltam:
+  - `afr_wellhub.public_base_url=https://erp2.jgma.com.br`;
   - `afr_wellhub.admin_notification_email` = e-mail do user.
-- [ ] **Step 5 (controlador, script no shell): confirmar os fatos do spec "Verificações no sandbox".**
-  1. Criar uma assinatura de teste com `nextDueDate` passado e cartão aprovado `5162 3062 1937 8829` via API.
-  2. Conferir:
-     - o status da cobrança vencida;
-     - se `DELETE /v3/payments/{id}` funciona nela;
-     - o que acontece com as cobranças ao fazer `DELETE /v3/subscriptions/{id}`;
-     - o `GET` de assinatura deletada (`deleted: true` ou 404).
-  3. Anotar no anexo do spec.
-  4. Se algum fato contradisser o código (ex.: deletar a assinatura já remove as cobranças), voltar à task dona antes de seguir.
+- [ ] **Step 5:** reservado; os fatos da API já saíram na Task 0.
 - [ ] **Step 6 (user paga):**
   1. Inscrição de teste pelo portal; o user paga o checkout.
   2. Simular o `CHECKOUT_PAID` no shell, como já foi feito no TotalPass.
