@@ -2277,6 +2277,16 @@ class WellhubCollaborator(models.Model):
         if pay and (pay.status or "").upper() not in _ASAAS_PAYMENT_STATUSES_PAID:
             pay.write({"status": "EXCLUDED"})
 
+    def _card_update_exclude_open_payments(self, subscription_id):
+        """Marca EXCLUDED os espelhos OVERDUE/PENDING de uma assinatura removida no Asaas."""
+        self.env["wellhub.asaas.payment"].search(
+            [
+                ("collaborator_id", "=", self.id),
+                ("asaas_subscription_id", "=", subscription_id),
+                ("status", "in", ("OVERDUE", "PENDING")),
+            ]
+        ).write({"status": "EXCLUDED"})
+
     def _card_update_complete(self, new_subscription_id, checkout_id=None):
         """Conclui a troca de cartão depois que o checkout de troca foi pago (spec §5).
 
@@ -2456,6 +2466,9 @@ class WellhubCollaborator(models.Model):
             try:
                 api_asaas.subscription_delete(old)
                 summary.append(_("Assinatura antiga %s cancelada.") % old)
+                # O Asaas remove as cobranças pendentes junto com a assinatura: o espelho local
+                # das em aberto (nunca as pagas) acompanha.
+                self._card_update_exclude_open_payments(old)
             except Exception as exc:
                 _logger.exception(
                     "Wellhub troca de cartão: falha ao cancelar %s (collaborator id=%s).",

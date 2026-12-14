@@ -170,6 +170,33 @@ class TestCardUpdateComplete(WellhubCase, MailCase):
         status = {p.asaas_payment_id: p.status for p in self.collab.payment_ids}
         self.assertEqual(status["pay_a"], "EXCLUDED")
 
+    def test_swap_excludes_old_open_payments_after_subscription_removed(self):
+        self.make_payment("pay_a", "OVERDUE", self.days_ago(3))
+        self.make_payment("pay_future", "PENDING", self.days_ago(-20))
+        self.make_payment("pay_late", "OVERDUE", self.days_ago(10))
+        self.make_payment("pay_paid", "RECEIVED", self.days_ago(40))
+        self.make_payment("pay_conf", "CONFIRMED", self.days_ago(70))
+        self._fake()
+        with self.mock_mail_gateway():
+            self.collab._card_update_complete("sub_new")
+        status = {p.asaas_payment_id: p.status for p in self.collab.payment_ids}
+        self.assertEqual(status["pay_future"], "EXCLUDED")
+        self.assertEqual(status["pay_late"], "EXCLUDED")
+        self.assertEqual(status["pay_paid"], "RECEIVED")
+        self.assertEqual(status["pay_conf"], "CONFIRMED")
+
+    def test_swap_keeps_old_open_payments_when_subscription_delete_fails(self):
+        self.make_payment("pay_future", "PENDING", self.days_ago(-20))
+
+        def fail(_params, _body):
+            raise UserError("Erro Asaas (400): não foi possível remover")
+
+        self._fake(extra={("DELETE", "/v3/subscriptions/sub_old"): fail})
+        with self.mock_mail_gateway():
+            self.collab._card_update_complete("sub_new")
+        status = {p.asaas_payment_id: p.status for p in self.collab.payment_ids}
+        self.assertEqual(status["pay_future"], "PENDING")
+
     def test_idempotent_second_call(self):
         fake = self._fake()
         with self.mock_mail_gateway():
