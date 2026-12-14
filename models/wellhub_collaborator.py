@@ -3,6 +3,7 @@
 
 import json
 import logging
+import math
 import secrets
 import threading
 import time
@@ -14,6 +15,7 @@ import odoo
 from odoo import SUPERUSER_ID, _, api, fields, models
 from odoo.exceptions import UserError, ValidationError
 
+from .asaas_api import AsaasRateLimited
 from .wellhub_asaas_payment import ASAAS_PAYMENT_STATUSES_PAID as _ASAAS_PAYMENT_STATUSES_PAID
 
 _logger = logging.getLogger(__name__)
@@ -795,14 +797,27 @@ class WellhubCollaborator(models.Model):
         return checkout_url
 
     def _asaas_reconcile_throttle(self):
-        """Pausa (s) entre GETs residuais do collect; ICP ``afr_wellhub.reconcile_throttle_seconds``."""
+        """Pausa (s) entre GETs individuais do collect; ICP ``afr_wellhub.reconcile_throttle_seconds``."""
         raw = self.env["ir.config_parameter"].sudo().get_param(
             "afr_wellhub.reconcile_throttle_seconds", "0.5"
         )
         try:
-            return max(float(raw), 0.0)
+            value = float(raw)
         except (TypeError, ValueError):
             return 0.5
+        if not math.isfinite(value):
+            return 0.5
+        return max(value, 0.0)
+
+    def _asaas_reconcile_max_single_gets(self):
+        """Teto de GETs individuais por execução; ICP ``afr_wellhub.reconcile_max_single_gets``."""
+        raw = self.env["ir.config_parameter"].sudo().get_param(
+            "afr_wellhub.reconcile_max_single_gets", "300"
+        )
+        try:
+            return max(int(raw), 0)
+        except (TypeError, ValueError):
+            return 300
 
     def _asaas_reconcile_collect(self):
         """Compara Odoo x Asaas (SOMENTE GET; não altera nada no Odoo nem no Asaas).
@@ -810,10 +825,12 @@ class WellhubCollaborator(models.Model):
         Opera sobre o recordset ou, se vazio, sobre todos os colaboradores com assinatura.
         Devolve uma linha por colaborador (ver chaves abaixo).
 
-        Usa listagens em massa (assinaturas com removidas + cobranças OVERDUE/PENDING), ~10
-        requisições qualquer que seja o escopo; um GET por cobrança só para o resíduo (cobrança
-        local em aberto que não está em aberto no Asaas), com pausa entre eles. Consultar uma a
-        uma estourava o limite do Asaas (HTTP 429 bloqueia a conta por minutos).
+        Usa listagens em massa (assinaturas com removidas + cobranças OVERDUE/PENDING), cujo
+        número de requisições depende do tamanho da conta Asaas (100 itens por página), não do
+        escopo. GET individual só para o resíduo: assinatura ausente da listagem (confirmação) e
+        cobrança local em aberto que não está em aberto no Asaas — com pausa entre eles, teto
+        por execução e parada total no primeiro HTTP 429. Consultar uma a uma estourava o
+        limite do Asaas (429 bloqueia a conta por minutos).
         """
         api = self.env["afr.wellhub.asaas.api"]
         recs = self or self.search([("asaas_subscription_id", "!=", False)])
@@ -826,7 +843,7 @@ class WellhubCollaborator(models.Model):
             return []
 
         def error_row(rec, sub_id, exc):
-            # Falha transitória (rede, 429, 5xx): linha de erro, nunca aplicável.
+            # Falha transitória (rede, 429, 5xx, teto): linha de erro, nunca aplicável.
             return {
                 "collaborator_id": rec.id,
                 "name": rec.name,
@@ -850,40 +867,65 @@ class WellhubCollaborator(models.Model):
             return [error_row(rec, sub_id, exc) for rec, sub_id in scope]
 
         throttle = self._asaas_reconcile_throttle()
-        residue_calls = 0
+        max_single = self._asaas_reconcile_max_single_gets()
+        single_calls = [0]
+
+        def single_get(fetch):
+            """GET individual com teto e pausa entre chamadas."""
+            if single_calls[0] >= max_single:
+                raise UserError(
+                    _("limite de consultas individuais atingido; rode de novo")
+                )
+            if single_calls[0] and throttle:
+                time.sleep(throttle)
+            single_calls[0] += 1
+            return fetch()
+
+        def fetch_payment(payment_id):
+            data = api._request("GET", f"/v3/payments/{payment_id}", allow_404=True)
+            if data is None:
+                return "ABSENT"
+            if data.get("deleted"):
+                # Cobrança removida mantém o status anterior: checar deleted antes de status.
+                return "DELETED"
+            return (data.get("status") or "").upper()
+
         rows = []
-        for rec, sub_id in scope:
+        for idx, (rec, sub_id) in enumerate(scope):
             try:
-                remote_status = remote_subs.get(sub_id, "NOT_FOUND")
+                remote_status = remote_subs.get(sub_id)
+                if remote_status is None:
+                    # Ausência na listagem não basta para NOT_FOUND: confirma individualmente.
+                    remote_status = single_get(
+                        lambda: api.subscription_fetch_status(sub_id)
+                    )
                 diffs = []
                 for pay in rec.payment_ids.filtered(
                     lambda p: (p.status or "").upper() in ("OVERDUE", "PENDING")
                 ):
                     local = (pay.status or "").upper()
-                    if pay.asaas_payment_id in remote_open:
-                        remote = remote_open[pay.asaas_payment_id]
+                    pid = pay.asaas_payment_id
+                    if pid in remote_open:
+                        remote = remote_open[pid]
                     else:
-                        if residue_calls and throttle:
-                            time.sleep(throttle)
-                        residue_calls += 1
-                        data = api._request(
-                            "GET", f"/v3/payments/{pay.asaas_payment_id}", allow_404=True
-                        )
-                        if data is None:
-                            remote = "ABSENT"
-                        elif data.get("deleted"):
-                            # Cobrança removida mantém o status anterior: checar deleted antes de status.
-                            remote = "DELETED"
-                        else:
-                            remote = (data.get("status") or "").upper()
+                        remote = single_get(lambda: fetch_payment(pid))
                     if remote != local:
                         diffs.append(
                             {
-                                "payment_id": pay.asaas_payment_id,
+                                "payment_id": pid,
                                 "local_status": local,
                                 "remote_status": remote,
                             }
                         )
+            except AsaasRateLimited as exc:
+                # Conta bloqueada: nenhuma requisição a mais; este e os restantes viram erro.
+                _logger.warning(
+                    "Reconcile: Asaas 429 no colaborador %s; interrompendo consultas: %s",
+                    rec.id,
+                    exc,
+                )
+                rows.extend(error_row(r, s, exc) for r, s in scope[idx:])
+                return rows
             except Exception as exc:
                 _logger.warning(
                     "Reconcile: não foi possível consultar o colaborador %s: %s", rec.id, exc

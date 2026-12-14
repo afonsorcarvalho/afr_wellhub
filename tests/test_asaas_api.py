@@ -187,3 +187,57 @@ class TestAsaasApi(WellhubCase):
         with patch(target, return_value=self._http_response(500)):
             with self.assertRaises(UserError):
                 self.api._request("GET", "/v3/subscriptions/x", allow_404=True)
+
+    def test_request_429_raises_rate_limited(self):
+        from odoo.addons.afr_wellhub.models.asaas_api import AsaasRateLimited
+
+        target = "odoo.addons.afr_wellhub.models.asaas_api.requests.request"
+        api_cls = self.registry["afr.wellhub.asaas.api"]
+        key_patcher = patch.object(api_cls, "_api_key", return_value="dummy")
+        key_patcher.start()
+        self.addCleanup(key_patcher.stop)
+        with patch(target, return_value=self._http_response(429, b"limite")):
+            with self.assertRaises(AsaasRateLimited) as cm:
+                self.api._request("GET", "/v3/payments/x", allow_404=True)
+        self.assertIsInstance(cm.exception, UserError)
+        self.assertIn("429", str(cm.exception))
+        # Outros erros HTTP continuam UserError comum.
+        with patch(target, return_value=self._http_response(500)):
+            with self.assertRaises(UserError) as cm:
+                self.api._request("GET", "/v3/payments/x")
+        self.assertNotIsInstance(cm.exception, AsaasRateLimited)
+
+    def test_list_all_rejects_malformed_page(self):
+        for body in ({}, {"data": None}, {"data": "x"}, [], None):
+            self.patch_asaas(FakeAsaas({("GET", "/v3/subscriptions"): body}))
+            with self.assertRaises(UserError, msg=repr(body)):
+                self.api.subscriptions_list_all()
+
+    def test_list_all_rejects_short_total_count(self):
+        self.patch_asaas(
+            FakeAsaas(
+                {
+                    ("GET", "/v3/subscriptions"): {
+                        "data": [{"id": "sub_1", "status": "ACTIVE"}],
+                        "hasMore": False,
+                        "totalCount": 2,
+                    }
+                }
+            )
+        )
+        with self.assertRaises(UserError):
+            self.api.subscriptions_list_all()
+
+    def test_list_all_accepts_matching_total_count(self):
+        self.patch_asaas(
+            FakeAsaas(
+                {
+                    ("GET", "/v3/payments"): {
+                        "data": [{"id": "pay_1", "status": "OVERDUE"}],
+                        "hasMore": False,
+                        "totalCount": 1,
+                    }
+                }
+            )
+        )
+        self.assertEqual(self.api.payments_list_by_status("OVERDUE"), {"pay_1": "OVERDUE"})

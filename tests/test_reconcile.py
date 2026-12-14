@@ -28,7 +28,11 @@ class TestReconcile(WellhubCase):
             limit = int(params.get("limit") or page_size)
             limit = min(limit, page_size)
             chunk = items[offset:offset + limit]
-            return {"data": chunk, "hasMore": offset + limit < len(items)}
+            return {
+                "data": chunk,
+                "hasMore": offset + limit < len(items),
+                "totalCount": len(items),
+            }
 
         return route
 
@@ -84,10 +88,136 @@ class TestReconcile(WellhubCase):
         )
 
     def test_collect_subscription_absent_from_listing_is_not_found(self):
-        self.patch_asaas(self._bulk(subs=[{"id": "sub_other", "status": "ACTIVE"}]))
+        """Ausente da listagem e 404 no GET de confirmação -> NOT_FOUND."""
+        fake = self.patch_asaas(
+            self._bulk(
+                subs=[{"id": "sub_other", "status": "ACTIVE"}],
+                extra={("GET", "/v3/subscriptions/sub_old"): FakeAsaas.NOT_FOUND},
+            )
+        )
         row = self._collect()[0]
         self.assertEqual(row["remote_status"], "NOT_FOUND")
         self.assertTrue(row["divergent"])
+        self.assertEqual(
+            len([c for c in fake.calls if c[1] == "/v3/subscriptions/sub_old"]), 1
+        )
+
+    def test_collect_subscription_absent_from_listing_confirmed_active(self):
+        """Ausência na listagem não basta: o GET individual diz ACTIVE -> não divergente."""
+        self.patch_asaas(
+            self._bulk(
+                subs=[{"id": "sub_other", "status": "ACTIVE"}],
+                extra={
+                    ("GET", "/v3/subscriptions/sub_old"): {"id": "sub_old", "status": "ACTIVE"},
+                },
+            )
+        )
+        row = self._collect()[0]
+        self.assertNotIn("error", row)
+        self.assertEqual(row["remote_status"], "ACTIVE")
+        self.assertFalse(row["divergent"])
+
+    def test_collect_empty_listing_body_yields_error_rows(self):
+        """HTTP 200 com corpo ``{}`` na listagem de assinaturas: tudo erro, nada divergente."""
+        other = self._second_collab()
+        fake = self._bulk()
+        fake.routes[("GET", "/v3/subscriptions")] = {}
+        self.patch_asaas(fake)
+        rows = (self.collab | other)._asaas_reconcile_collect()
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertTrue(row.get("error"))
+            self.assertFalse(row["divergent"])
+
+    def _pay(self, collab, pid, status="OVERDUE"):
+        return self.env["wellhub.asaas.payment"].create(
+            {
+                "asaas_payment_id": pid,
+                "collaborator_id": collab.id,
+                "asaas_customer_id": collab.asaas_customer_id,
+                "asaas_subscription_id": collab.asaas_subscription_id,
+                "status": status,
+                "value": 78.9,
+                "due_date": self.days_ago(10),
+            }
+        )
+
+    def _rate_limited(self, params, body):
+        from odoo.addons.afr_wellhub.models.asaas_api import AsaasRateLimited
+
+        raise AsaasRateLimited("Erro Asaas (429): acesso temporariamente bloqueado")
+
+    def test_collect_stops_all_requests_on_429(self):
+        a = self._second_collab("a")
+        b = self._second_collab("b")
+        self._pay(a, "pay_a")
+        self._pay(b, "pay_b")
+        fake = self.patch_asaas(
+            self._bulk(
+                subs=[
+                    {"id": "sub_old", "status": "ACTIVE"},
+                    {"id": "sub_twoa", "status": "ACTIVE"},
+                    {"id": "sub_twob", "status": "ACTIVE"},
+                ],
+                extra={
+                    ("GET", "/v3/payments/pay_a"): self._rate_limited,
+                    ("GET", "/v3/payments/pay_b"): {"id": "pay_b", "status": "RECEIVED"},
+                },
+            )
+        )
+        rows = (self.collab | a | b)._asaas_reconcile_collect()
+        by_id = {r["collaborator_id"]: r for r in rows}
+        self.assertEqual(set(by_id), {self.collab.id, a.id, b.id})
+        first = by_id[self.collab.id]
+        self.assertNotIn("error", first)
+        self.assertEqual(first["remote_status"], "ACTIVE")
+        for rec in (a, b):
+            self.assertIn("429", by_id[rec.id]["error"])
+            self.assertFalse(by_id[rec.id]["divergent"])
+        self.assertEqual(fake.calls[-1][1], "/v3/payments/pay_a")
+        self.assertFalse([c for c in fake.calls if c[1] == "/v3/payments/pay_b"])
+
+    def test_collect_caps_single_gets(self):
+        self.env["ir.config_parameter"].sudo().set_param(
+            "afr_wellhub.reconcile_max_single_gets", "1"
+        )
+        a = self._second_collab("a")
+        b = self._second_collab("b")
+        self._pay(a, "pay_a")
+        fake = self.patch_asaas(
+            self._bulk(
+                subs=[
+                    {"id": "sub_old", "status": "ACTIVE"},
+                    {"id": "sub_twob", "status": "ACTIVE"},
+                ],
+                extra={
+                    # sub_twoa ausente da listagem: o GET de confirmação gasta a cota.
+                    ("GET", "/v3/subscriptions/sub_twoa"): {"id": "sub_twoa", "status": "ACTIVE"},
+                },
+            )
+        )
+        self.make_payment("pay_c", "OVERDUE", self.days_ago(10))
+        rows = (a | self.collab | b)._asaas_reconcile_collect()
+        by_id = {r["collaborator_id"]: r for r in rows}
+        # a: confirmação usou a única consulta; o residual pay_a já estoura a cota.
+        self.assertIn("limite de consultas individuais atingido", by_id[a.id]["error"])
+        self.assertIn("limite de consultas individuais atingido", by_id[self.collab.id]["error"])
+        self.assertFalse(by_id[a.id]["divergent"])
+        # b não precisa de consulta individual: segue normal.
+        self.assertNotIn("error", by_id[b.id])
+        self.assertFalse(by_id[b.id]["divergent"])
+        self.assertEqual(self._single_gets(fake), [])
+        self.assertEqual(
+            len([c for c in fake.calls if c[1].startswith("/v3/subscriptions/")]), 1
+        )
+
+    def test_collect_throttle_rejects_non_finite(self):
+        icp = self.env["ir.config_parameter"].sudo()
+        for raw in ("inf", "nan", "-inf", "abc"):
+            icp.set_param("afr_wellhub.reconcile_throttle_seconds", raw)
+            self.assertEqual(self.collab._asaas_reconcile_throttle(), 0.5, raw)
+        icp.set_param("afr_wellhub.reconcile_throttle_seconds", "-1")
+        self.assertEqual(self.collab._asaas_reconcile_throttle(), 0.0)
 
     def test_collect_flags_absent_payment(self):
         self.make_payment("pay_a", "OVERDUE", self.days_ago(10))

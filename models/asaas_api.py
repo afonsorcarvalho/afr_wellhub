@@ -26,6 +26,13 @@ ASAAS_FRONTEND_SANDBOX = "https://sandbox.asaas.com"
 ASAAS_WELLHUB_PORTAL_GROUP_NAME = "Wellhub"
 
 
+class AsaasRateLimited(UserError):
+    """HTTP 429 do Asaas: a conta está bloqueada por excesso de requisições.
+
+    Quem faz chamadas em série deve parar de chamar ao receber esta exceção.
+    """
+
+
 class AfrWellhubAsaasApi(models.AbstractModel):
     _name = "afr.wellhub.asaas.api"
     _description = "Cliente API Asaas (Wellhub)"
@@ -122,7 +129,8 @@ class AfrWellhubAsaasApi(models.AbstractModel):
                 path,
                 msg[:500],
             )
-            raise UserError(
+            exc_cls = AsaasRateLimited if response.status_code == 429 else UserError
+            raise exc_cls(
                 _("Erro Asaas (%(status)s): %(msg)s")
                 % {"status": response.status_code, "msg": msg}
             )
@@ -755,17 +763,35 @@ class AfrWellhubAsaasApi(models.AbstractModel):
 
     @api.model
     def _list_all(self, path, params):
-        """Percorre uma listagem paginada (limit 100) até ``hasMore`` falso ou página vazia."""
+        """Percorre uma listagem paginada (limit 100) até ``hasMore`` falso ou página vazia.
+
+        Estrita: página que não seja ``{"data": [...]}`` ou total coletado abaixo de
+        ``totalCount`` levanta ``UserError`` — listagem incompleta faria "ausente" parecer
+        "inexistente" no chamador.
+        """
         found = []
         offset = 0
+        total = None
         while True:
             page_params = dict(params, limit=100, offset=offset)
-            data = self._request("GET", path, params=page_params) or {}
-            items = data.get("data") or []
+            data = self._request("GET", path, params=page_params)
+            if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+                raise UserError(
+                    _("Resposta inesperada do Asaas na listagem %(path)s (offset %(offset)s).")
+                    % {"path": path, "offset": offset}
+                )
+            items = data["data"]
+            if isinstance(data.get("totalCount"), int):
+                total = data["totalCount"]
             found.extend(items)
             if not data.get("hasMore") or not items:
                 break
             offset += len(items)
+        if total is not None and len(found) < total:
+            raise UserError(
+                _("Listagem incompleta do Asaas em %(path)s: %(got)s de %(total)s itens.")
+                % {"path": path, "got": len(found), "total": total}
+            )
         return found
 
     @api.model
