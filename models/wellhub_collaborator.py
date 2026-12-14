@@ -794,36 +794,88 @@ class WellhubCollaborator(models.Model):
         )
         return checkout_url
 
+    def _asaas_reconcile_throttle(self):
+        """Pausa (s) entre GETs residuais do collect; ICP ``afr_wellhub.reconcile_throttle_seconds``."""
+        raw = self.env["ir.config_parameter"].sudo().get_param(
+            "afr_wellhub.reconcile_throttle_seconds", "0.5"
+        )
+        try:
+            return max(float(raw), 0.0)
+        except (TypeError, ValueError):
+            return 0.5
+
     def _asaas_reconcile_collect(self):
         """Compara Odoo x Asaas (SOMENTE GET; não altera nada no Odoo nem no Asaas).
 
         Opera sobre o recordset ou, se vazio, sobre todos os colaboradores com assinatura.
         Devolve uma linha por colaborador (ver chaves abaixo).
+
+        Usa listagens em massa (assinaturas com removidas + cobranças OVERDUE/PENDING), ~10
+        requisições qualquer que seja o escopo; um GET por cobrança só para o resíduo (cobrança
+        local em aberto que não está em aberto no Asaas), com pausa entre eles. Consultar uma a
+        uma estourava o limite do Asaas (HTTP 429 bloqueia a conta por minutos).
         """
         api = self.env["afr.wellhub.asaas.api"]
         recs = self or self.search([("asaas_subscription_id", "!=", False)])
+        scope = [
+            (rec, (rec.asaas_subscription_id or "").strip())
+            for rec in recs
+            if (rec.asaas_subscription_id or "").strip()
+        ]
+        if not scope:
+            return []
+
+        def error_row(rec, sub_id, exc):
+            # Falha transitória (rede, 429, 5xx): linha de erro, nunca aplicável.
+            return {
+                "collaborator_id": rec.id,
+                "name": rec.name,
+                "local_subscription_id": sub_id,
+                "remote_status": None,
+                "payment_diffs": [],
+                "divergent": False,
+                "error": str(exc),
+            }
+
+        # As listagens cobrem a conta Asaas inteira (TotalPass, rifa etc. também): só os ids
+        # são casados com os registros locais; nada mais delas é usado.
+        try:
+            remote_subs = api.subscriptions_list_all(include_deleted=True)
+            remote_open = {}
+            for status in ("OVERDUE", "PENDING"):
+                remote_open.update(api.payments_list_by_status(status))
+        except Exception as exc:
+            # Sem a listagem completa, "ausente" não significa NOT_FOUND: tudo vira erro.
+            _logger.warning("Reconcile: falha na listagem em massa do Asaas: %s", exc)
+            return [error_row(rec, sub_id, exc) for rec, sub_id in scope]
+
+        throttle = self._asaas_reconcile_throttle()
+        residue_calls = 0
         rows = []
-        for rec in recs:
-            sub_id = (rec.asaas_subscription_id or "").strip()
-            if not sub_id:
-                continue
+        for rec, sub_id in scope:
             try:
-                remote_status = api.subscription_fetch_status(sub_id)
+                remote_status = remote_subs.get(sub_id, "NOT_FOUND")
                 diffs = []
                 for pay in rec.payment_ids.filtered(
                     lambda p: (p.status or "").upper() in ("OVERDUE", "PENDING")
                 ):
                     local = (pay.status or "").upper()
-                    data = api._request(
-                        "GET", f"/v3/payments/{pay.asaas_payment_id}", allow_404=True
-                    )
-                    if data is None:
-                        remote = "ABSENT"
-                    elif data.get("deleted"):
-                        # Cobrança removida mantém o status anterior: checar deleted antes de status.
-                        remote = "DELETED"
+                    if pay.asaas_payment_id in remote_open:
+                        remote = remote_open[pay.asaas_payment_id]
                     else:
-                        remote = (data.get("status") or "").upper()
+                        if residue_calls and throttle:
+                            time.sleep(throttle)
+                        residue_calls += 1
+                        data = api._request(
+                            "GET", f"/v3/payments/{pay.asaas_payment_id}", allow_404=True
+                        )
+                        if data is None:
+                            remote = "ABSENT"
+                        elif data.get("deleted"):
+                            # Cobrança removida mantém o status anterior: checar deleted antes de status.
+                            remote = "DELETED"
+                        else:
+                            remote = (data.get("status") or "").upper()
                     if remote != local:
                         diffs.append(
                             {
@@ -833,21 +885,10 @@ class WellhubCollaborator(models.Model):
                             }
                         )
             except Exception as exc:
-                # Falha transitória (rede, 429, 5xx): linha de erro, nunca aplicável.
                 _logger.warning(
                     "Reconcile: não foi possível consultar o colaborador %s: %s", rec.id, exc
                 )
-                rows.append(
-                    {
-                        "collaborator_id": rec.id,
-                        "name": rec.name,
-                        "local_subscription_id": sub_id,
-                        "remote_status": None,
-                        "payment_diffs": [],
-                        "divergent": False,
-                        "error": str(exc),
-                    }
-                )
+                rows.append(error_row(rec, sub_id, exc))
                 continue
             rows.append(
                 {

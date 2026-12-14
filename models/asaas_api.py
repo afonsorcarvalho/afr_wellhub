@@ -754,5 +754,52 @@ class AfrWellhubAsaasApi(models.AbstractModel):
         return self._request("GET", "/v3/payments", params=params)
 
     @api.model
+    def _list_all(self, path, params):
+        """Percorre uma listagem paginada (limit 100) até ``hasMore`` falso ou página vazia."""
+        found = []
+        offset = 0
+        while True:
+            page_params = dict(params, limit=100, offset=offset)
+            data = self._request("GET", path, params=page_params) or {}
+            items = data.get("data") or []
+            found.extend(items)
+            if not data.get("hasMore") or not items:
+                break
+            offset += len(items)
+        return found
+
+    @api.model
+    def subscriptions_list_all(self, include_deleted=True):
+        """Mapa ``id -> status remoto`` de TODAS as assinaturas da conta.
+
+        Mesma normalização de ``subscription_fetch_status``: removida -> ``DELETED``, senão o
+        ``status`` em maiúsculas. Sem ``includeDeleted`` o Asaas omite as removidas (que viriam
+        com ``deleted: true`` / ``INACTIVE``). Quem não estiver no mapa é ``NOT_FOUND``.
+        """
+        params = {}
+        if include_deleted:
+            params["includeDeleted"] = "true"
+        result = {}
+        for item in self._list_all("/v3/subscriptions", params):
+            sub_id = item.get("id")
+            if not sub_id:
+                continue
+            if item.get("deleted"):
+                result[sub_id] = "DELETED"
+            else:
+                result[sub_id] = (item.get("status") or "").upper()
+        return result
+
+    @api.model
+    def payments_list_by_status(self, status):
+        """Mapa ``id -> status`` das cobranças da conta inteira com ``status`` (ignora removidas)."""
+        result = {}
+        for item in self._list_all("/v3/payments", {"status": status}):
+            if item.get("deleted") or not item.get("id"):
+                continue
+            result[item["id"]] = (item.get("status") or "").upper()
+        return result
+
+    @api.model
     def payment_get(self, payment_id):
         return self._request("GET", f"/v3/payments/{payment_id}")
