@@ -2029,11 +2029,20 @@ class WellhubCollaborator(models.Model):
                             )
                             % old_payment_id
                         )
-                else:
+                elif (remote.get("status") or "").upper() in ("OVERDUE", "PENDING"):
+                    # PENDING apaga independente do vencimento: a troca começou nesta
+                    # cobrança e ela ainda não foi cobrada.
                     api_asaas.payment_delete(old_payment_id)
                     summary.append(
                         _("Cobrança em aberto %s da assinatura antiga removida.")
                         % old_payment_id
+                    )
+                else:
+                    # Status intermediário (ex.: AWAITING_RISK_ANALYSIS, REFUNDED): não mexe.
+                    summary.append(
+                        manual
+                        % (_("cobrança antiga %(id)s em status %(st)s")
+                           % {"id": old_payment_id, "st": remote.get("status") or "—"})
                     )
             except Exception as exc:
                 _logger.exception(

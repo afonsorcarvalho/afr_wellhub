@@ -185,6 +185,35 @@ class TestCardUpdateComplete(WellhubCase, MailCase):
         self.assertNotIn(("DELETE", "/v3/payments/pay_a"), mutations)
         self.assertIn(("DELETE", "/v3/subscriptions/sub_old"), mutations)
 
+    def test_old_payment_other_status_left_untouched(self):
+        for status in ("AWAITING_RISK_ANALYSIS", "REFUNDED"):
+            with self.subTest(status=status):
+                self.collab.with_context(afr_wellhub_skip_asaas_sync=True).write(
+                    {
+                        "card_update_pending": True,
+                        "card_update_old_subscription_id": "sub_old",
+                        "card_update_old_payment_id": "pay_a",
+                        "asaas_subscription_id": "sub_old",
+                        "asaas_retired_subscription_ids": False,
+                    }
+                )
+                with self.mock_mail_gateway():
+                    fake = self._fake(old_status=status)
+                    self.collab._card_update_complete("sub_new")
+                    mutations = self._mutations(fake)
+                    self.assertNotIn(("DELETE", "/v3/payments/pay_a"), mutations)
+                    self.assertFalse([c for c in mutations if c[0] == "POST"])
+                    self.assertIn(("DELETE", "/v3/subscriptions/sub_old"), mutations)
+                    body = self._admin_mails().body_html
+                    self.assertIn("concluir manualmente", body)
+                    self.assertIn(status, body)
+
+    def test_pending_old_payment_is_deleted(self):
+        fake = self._fake(old_status="PENDING")
+        with self.mock_mail_gateway():
+            self.collab._card_update_complete("sub_new")
+        self.assertIn(("DELETE", "/v3/payments/pay_a"), self._mutations(fake))
+
     def test_second_overdue_left_untouched(self):
         old = [
             self._pay("pay_a", "OVERDUE", "sub_old", 40),
